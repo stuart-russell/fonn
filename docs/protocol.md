@@ -1,8 +1,61 @@
-# Protocol
+# Fonn engine protocol
 
-The engine protocol is newline-delimited JSON over a Unix socket, Windows named
-pipe, or loopback TCP. Every request carries an `id`; every event carries a
-per-session `seq`. The protocol version is negotiated in `hello`.
+The engine speaks newline-delimited JSON over a Unix socket, a Windows named
+pipe (planned) or loopback TCP. Each line is one JSON object.
 
-This document will be generated from `schema/protocol.schema.json` once the
-protocol types land.
+## Handshake
+
+```json
+{"id":1,"method":"hello","params":{"client":"my-tui","protocol":1,"capabilities":["events"],"token":null}}
+```
+
+```json
+{"id":1,"result":{"protocol":1,"server":"0.0.1","session_active":false,"capabilities":["core","events"]}}
+```
+
+If the engine was started with `--token`, the same token must be supplied in
+`hello.params.token`.
+
+## Requests
+
+| Method | Parameters | Result |
+|---|---|---|
+| `ping` | — | `{"pong":true}` |
+| `session.status` | — | `{"active":bool}` |
+| `auth.login_password` | `username`, `password`, optional `captcha` | `SessionInfo` |
+| `auth.qr.start` | — | `{session_id, qr_payload}` |
+| `auth.qr.poll` | `session_id` | `"Pending"`, `{"Success":{token}}`, `"Cancelled"` or `"Expired"` |
+| `auth.logout` | — | `{"ok":true}` |
+| `home` | — | `{user, servers}` |
+| `channels` | `guild_id` | `ChannelSummary[]` |
+| `messages` | `channel_id` | `Message[]` |
+| `message.send` | `channel_id`, `content` | `Message` |
+| `friends` | — | `FriendSummary[]` |
+| `presences` | — | `{user_id: Presence}` |
+| `dm.list` | — | `DmSummary[]` |
+| `dm.create` | `recipient_id` | `DmSummary` |
+| `status.set` | `status` (`online`, `idle`, `dnd`, `offline`, `invisible`) | `{"ok":true}` |
+| `subscribe` | `topics` | `{"subscribed":true}` (events are broadcast to every connection) |
+
+Errors use a stable shape:
+
+```json
+{"id":2,"error":{"code":"unauthorized","message":"invalid engine token"}}
+```
+
+## Events
+
+Events are pushed to every connected client:
+
+```json
+{"event":"message.create","seq":42,"session":"default","data":{"channel_id":"…","message":{…}}}
+```
+
+Event names: `message.create`, `message.update`, `message.delete`,
+`message.delete_bulk`, `presence.init`, `presence.update`, `voice.state`,
+`members.ready`, `guild_folders.updated`, `servers.updated`, `notification`.
+
+## Versioning
+
+The protocol version is negotiated in `hello`. Additive methods/events keep the
+same major version; breaking changes bump `PROTOCOL_VERSION`.
