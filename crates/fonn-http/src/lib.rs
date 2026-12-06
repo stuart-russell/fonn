@@ -768,7 +768,7 @@ fn parse_author(value: &serde_json::Value) -> Author {
     }
 }
 
-pub(crate) fn parse_message(value: &serde_json::Value) -> Message {
+pub fn parse_message(value: &serde_json::Value) -> Message {
     let id = value
         .get("id")
         .and_then(|v| v.as_str())
