@@ -760,9 +760,7 @@ dependencies = [
 name = "fonn-auth"
 version = "0.0.1"
 dependencies = [
- "fonn-core",
  "fonn-http",
- "tokio",
 ]
 
 [[package]]
@@ -787,10 +785,6 @@ dependencies = [
 [[package]]
 name = "fonn-core"
 version = "0.0.1"
-dependencies = [
- "serde",
- "thiserror",
-]
 
 [[package]]
 name = "fonn-engine"
@@ -810,7 +804,6 @@ name = "fonn-gateway"
 version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
- "fonn-core",
  "fonn-http",
  "fonn-state",
  "futures-util",
@@ -825,8 +818,6 @@ name = "fonn-http"
 version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
- "fonn-core",
- "fonn-model",
  "futures-util",
  "rand 0.8.8",
  "reqwest",
@@ -843,16 +834,11 @@ dependencies = [
 [[package]]
 name = "fonn-model"
 version = "0.0.1"
-dependencies = [
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "fonn-protocol"
 version = "0.0.1"
 dependencies = [
- "fonn-model",
  "serde",
  "serde_json",
 ]
@@ -861,11 +847,8 @@ dependencies = [
 name = "fonn-runtime"
 version = "0.0.1"
 dependencies = [
- "fonn-core",
  "fonn-gateway",
  "fonn-http",
- "fonn-model",
- "fonn-protocol",
  "fonn-state",
  "fonn-store",
  "keyring",
@@ -887,8 +870,6 @@ name = "fonn-store"
 version = "0.0.1"
 dependencies = [
  "fonn-http",
- "serde",
- "serde_json",
  "sqlx",
  "tokio",
 ]
