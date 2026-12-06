@@ -1,0 +1,8 @@
+[package]
+name = "fonn-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fonn-protocol = { path = "../fonn-protocol" }

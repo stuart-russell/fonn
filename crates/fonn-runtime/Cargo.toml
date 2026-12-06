@@ -1,0 +1,16 @@
+[package]
+name = "fonn-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fonn-core = { path = "../fonn-core" }
+fonn-model = { path = "../fonn-model" }
+fonn-protocol = { path = "../fonn-protocol" }
+fonn-http = { path = "../fonn-http" }
+fonn-auth = { path = "../fonn-auth" }
+fonn-gateway = { path = "../fonn-gateway" }
+fonn-state = { path = "../fonn-state" }
+fonn-store = { path = "../fonn-store" }
+tokio.workspace = true
