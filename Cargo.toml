@@ -6,8 +6,6 @@ members = ["crates/*"]
 version = "0.0.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/stuart-russell/fonn"
-rust-version = "1.85"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -22,7 +20,7 @@ rand = "0.8"
 sha2 = "0.10"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
-tracing = "0.1"
+toml = "0.8"
 
 [profile.release]
 lto = true

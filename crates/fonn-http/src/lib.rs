@@ -20,8 +20,6 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
-use crate::settings_proto;
-
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub type QrSessionStore = AsyncMutex<HashMap<String, Arc<StdMutex<QrPollResult>>>>;
 
