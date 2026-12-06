@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 fonn-protocol = { path = "../fonn-protocol" }
+serde_json.workspace = true
+tokio.workspace = true

@@ -10,4 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 fonn-client = { path = "../fonn-client" }
+clap.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 fonn-runtime = { path = "../fonn-runtime" }
 fonn-client = { path = "../fonn-client" }
+fonn-protocol = { path = "../fonn-protocol" }

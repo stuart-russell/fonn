@@ -9,8 +9,10 @@ fonn-core = { path = "../fonn-core" }
 fonn-model = { path = "../fonn-model" }
 fonn-protocol = { path = "../fonn-protocol" }
 fonn-http = { path = "../fonn-http" }
-fonn-auth = { path = "../fonn-auth" }
 fonn-gateway = { path = "../fonn-gateway" }
 fonn-state = { path = "../fonn-state" }
 fonn-store = { path = "../fonn-store" }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+keyring.workspace = true

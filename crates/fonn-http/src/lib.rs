@@ -176,6 +176,21 @@ pub enum LoginError {
     Other(String),
 }
 
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoginError::InvalidCredentials => write!(f, "invalid credentials"),
+            LoginError::CaptchaRequired(_) => write!(f, "captcha required"),
+            LoginError::MfaRequired => write!(f, "multi-factor authentication required"),
+            LoginError::CredentialsNotConfigured => write!(f, "credentials not configured"),
+            LoginError::Network => write!(f, "network error"),
+            LoginError::Other(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for LoginError {}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiscordCredentials {
     pub client_id: Option<String>,
