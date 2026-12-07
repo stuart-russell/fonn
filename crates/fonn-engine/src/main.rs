@@ -63,6 +63,28 @@ impl EventSink for EngineSink {
                 "voice.error",
                 json!({ "guild_id": guild_id, "message": message }),
             ),
+            RuntimeEvent::VoiceSelfState {
+                guild_id,
+                channel_id,
+                muted,
+                deafened,
+            } => (
+                "voice.self_state",
+                json!({
+                    "guild_id": guild_id,
+                    "channel_id": channel_id,
+                    "muted": muted,
+                    "deafened": deafened,
+                }),
+            ),
+            RuntimeEvent::VoiceMicLevel {
+                level,
+                muted,
+                deafened,
+            } => (
+                "voice.mic_level",
+                json!({ "level": level, "muted": muted, "deafened": deafened }),
+            ),
             RuntimeEvent::MembersReady(payload) => ("members.ready", to_json(payload)),
             RuntimeEvent::GuildFoldersUpdated(payload) => {
                 ("guild_folders.updated", to_json(payload))
@@ -406,6 +428,64 @@ async fn handle_request(
                     .map_err(|error| ("voice".to_string(), error)),
                 Err(error) => Err(error),
             }
+        }
+        "voice.mute" => {
+            #[derive(Deserialize)]
+            struct VoiceMuteParams {
+                muted: bool,
+            }
+            match parse::<VoiceMuteParams>(params) {
+                Ok(voice) => runtime
+                    .set_voice_mute(voice.muted)
+                    .await
+                    .map(|_| json!({ "ok": true }))
+                    .map_err(|error| ("voice".to_string(), error)),
+                Err(error) => Err(error),
+            }
+        }
+        "voice.deafen" => {
+            #[derive(Deserialize)]
+            struct VoiceDeafenParams {
+                deafened: bool,
+            }
+            match parse::<VoiceDeafenParams>(params) {
+                Ok(voice) => runtime
+                    .set_voice_deafen(voice.deafened)
+                    .await
+                    .map(|_| json!({ "ok": true }))
+                    .map_err(|error| ("voice".to_string(), error)),
+                Err(error) => Err(error),
+            }
+        }
+        "voice.devices" => Ok(json!(runtime.voice_devices())),
+        "voice.set_devices" => {
+            let input = match params.get("input") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(name)) => Some(Some(name.clone())),
+                Some(_) => {
+                    return Response::error(id, "bad_params", "input must be a string or null")
+                }
+            };
+            let output = match params.get("output") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(name)) => Some(Some(name.clone())),
+                Some(_) => {
+                    return Response::error(id, "bad_params", "output must be a string or null")
+                }
+            };
+            if let Some(selection) = input {
+                if let Err(error) = runtime.set_voice_input_device(selection).await {
+                    return Response::error(id, "voice", error);
+                }
+            }
+            if let Some(selection) = output {
+                if let Err(error) = runtime.set_voice_output_device(selection).await {
+                    return Response::error(id, "voice", error);
+                }
+            }
+            Ok(json!({ "ok": true }))
         }
         "rest.request" => {
             #[derive(Deserialize)]

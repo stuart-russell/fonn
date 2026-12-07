@@ -37,12 +37,27 @@ If the engine was started with `--token`, the same token must be supplied in
 | `status.set` | `status` (`online`, `idle`, `dnd`, `offline`, `invisible`) | `{"ok":true}` |
 | `voice.join` | `guild_id`, `channel_id` | `{"ok":true}` |
 | `voice.leave` | `guild_id` | `{"ok":true}` |
-
-`voice.join` connects the voice transport, opens the default microphone and
-speaker, and starts sending/receiving audio. Audio never crosses the protocol:
-frontends only issue `voice.join`/`voice.leave` and observe the voice events.
+| `voice.mute` | `muted` (bool) | `{"ok":true}` |
+| `voice.deafen` | `deafened` (bool) | `{"ok":true}` |
+| `voice.devices` | — | `{input, output, input_selected, output_selected}` |
+| `voice.set_devices` | optional `input`, optional `output` (string or null) | `{"ok":true}` |
 | `rest.request` | `method`, `path`, optional `body` | raw JSON result |
 | `subscribe` | `topics` | `{"subscribed":true}` (events are broadcast to every connection) |
+
+`voice.join` connects the voice transport, opens the selected microphone and
+speaker, and starts sending/receiving audio. `voice.mute` and `voice.deafen`
+apply immediately while connected and are remembered for the next join.
+`voice.set_devices` applies device changes live without leaving the channel;
+omit a field to leave that direction unchanged, or send `null` to select the
+system default. `voice.devices` lists platform device names and the current
+selections, for example:
+
+```json
+{"input":["pulse"],"output":["pulse"],"input_selected":null,"output_selected":"pulse"}
+```
+
+Audio never crosses the protocol: frontends only issue these commands and
+observe the voice events below.
 
 `rest.request` is the escape hatch for the admin surface (roles, bans, invites,
 server settings, audit log, etc.). `path` must be a relative Discord API path
@@ -70,7 +85,13 @@ Events are pushed to every connected client:
 Event names: `message.create`, `message.update`, `message.delete`,
 `message.delete_bulk`, `presence.init`, `presence.update`, `voice.state`,
 `voice.server_update`, `voice.connected`, `voice.disconnected`, `voice.error`,
-`members.ready`, `guild_folders.updated`, `servers.updated`, `notification`.
+`voice.self_state`, `voice.mic_level`, `members.ready`, `guild_folders.updated`,
+`servers.updated`, `notification`.
+
+`voice.self_state` reports `{guild_id, channel_id, muted, deafened}` whenever the
+connection or the user's mute/deafen flags change. `voice.mic_level` reports
+`{level, muted, deafened}` about ten times per second while connected; `level`
+is normalised to `0.0`–`1.0` and is zero while muted or deafened.
 
 ## Versioning
 

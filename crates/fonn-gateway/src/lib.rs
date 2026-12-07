@@ -73,6 +73,8 @@ pub struct VoiceStateUpdatePayload {
     pub user_id: String,
     pub channel_id: Option<String>,
     pub session_id: Option<String>,
+    pub self_mute: bool,
+    pub self_deaf: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1062,6 +1064,14 @@ fn parse_voice_state_update(data: &Value) -> Option<VoiceStateUpdatePayload> {
             .get("session_id")
             .and_then(|v| v.as_str())
             .map(String::from),
+        self_mute: data
+            .get("self_mute")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        self_deaf: data
+            .get("self_deaf")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 

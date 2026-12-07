@@ -13,14 +13,15 @@
 use std::collections::VecDeque;
 use std::io::{Read, Result as IoResult, Seek, SeekFrom};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
+use serde::Serialize;
 use songbird::driver::{DecodeConfig, DecodeMode, Driver};
 use songbird::events::{CoreEvent, Event, EventContext, EventHandler, TrackEvent};
 use songbird::id::{ChannelId, GuildId, UserId};
@@ -46,11 +47,29 @@ pub struct VoiceConnectionInfo {
     pub user_id: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceDevices {
+    pub input: Vec<String>,
+    pub output: Vec<String>,
+    pub input_selected: Option<String>,
+    pub output_selected: Option<String>,
+}
+
+struct AudioStreamHandle {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
 pub struct VoiceManager {
     driver: tokio::sync::Mutex<Driver>,
     playback: Arc<Mutex<Playback>>,
-    stop: Arc<AtomicBool>,
-    audio_threads: Mutex<Vec<JoinHandle<()>>>,
+    muted: AtomicBool,
+    deafened: Arc<AtomicBool>,
+    mic_level: Arc<AtomicU32>,
+    input_device: Mutex<Option<String>>,
+    output_device: Mutex<Option<String>>,
+    output_stream: Mutex<Option<AudioStreamHandle>>,
+    mic_stream: Mutex<Option<AudioStreamHandle>>,
     mic_track: Mutex<Option<TrackHandle>>,
     connected: Mutex<Option<(u64, u64)>>,
 }
@@ -67,19 +86,26 @@ impl VoiceManager {
         let config = Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::default()));
         let mut driver = Driver::new(config);
         let playback = Arc::new(Mutex::new(Playback::default()));
+        let deafened = Arc::new(AtomicBool::new(false));
         // Register once; songbird keeps global event handlers across reconnects.
         driver.add_global_event(
             Event::Core(CoreEvent::VoiceTick),
             VoiceTickHandler {
                 playback: Arc::clone(&playback),
+                deafened: Arc::clone(&deafened),
             },
         );
         driver.add_global_event(Event::Track(TrackEvent::Error), TrackErrorLogger);
         Self {
             driver: tokio::sync::Mutex::new(driver),
             playback,
-            stop: Arc::new(AtomicBool::new(false)),
-            audio_threads: Mutex::new(Vec::new()),
+            muted: AtomicBool::new(false),
+            deafened,
+            mic_level: Arc::new(AtomicU32::new(0)),
+            input_device: Mutex::new(None),
+            output_device: Mutex::new(None),
+            output_stream: Mutex::new(None),
+            mic_stream: Mutex::new(None),
             mic_track: Mutex::new(None),
             connected: Mutex::new(None),
         }
@@ -104,41 +130,44 @@ impl VoiceManager {
             user_id: UserId::from(user_id),
         };
 
-        self.stop.store(false, Ordering::SeqCst);
         self.playback.lock().unwrap().reset();
+        self.mic_level.store(0f32.to_bits(), Ordering::SeqCst);
 
-        let mut threads = Vec::new();
-        match spawn_output(Arc::clone(&self.playback), Arc::clone(&self.stop)) {
-            Ok(handle) => threads.push(handle),
+        let output_selection = self.output_device.lock().unwrap().clone();
+        match self.start_output(output_selection) {
+            Ok(()) => {}
             Err(error) => eprintln!("[voice] output unavailable: {error}"),
         }
 
-        let mut driver = self.driver.lock().await;
-        if let Err(error) = driver.connect(connection).await {
-            drop(driver);
-            self.stop.store(true, Ordering::SeqCst);
-            for handle in threads {
-                let _ = handle.join();
+        {
+            let mut driver = self.driver.lock().await;
+            if let Err(error) = driver.connect(connection).await {
+                drop(driver);
+                self.stop_audio_streams();
+                return Err(error.to_string());
             }
-            return Err(error.to_string());
+            driver.mute(self.effective_mute());
         }
 
-        match spawn_microphone(Arc::clone(&self.stop)) {
+        *self.connected.lock().unwrap() = Some((info.guild_id, info.channel_id));
+
+        let input_selection = self.input_device.lock().unwrap().clone();
+        match spawn_microphone(Arc::clone(&self.mic_level), input_selection).await {
             Ok((input, handle)) => {
-                *self.mic_track.lock().unwrap() = Some(driver.play_input(input));
-                threads.push(handle);
+                let track = {
+                    let mut driver = self.driver.lock().await;
+                    driver.play_input(input)
+                };
+                *self.mic_track.lock().unwrap() = Some(track);
+                *self.mic_stream.lock().unwrap() = Some(handle);
             }
             Err(error) => eprintln!("[voice] microphone unavailable: {error}"),
         }
-        drop(driver);
-
-        *self.audio_threads.lock().unwrap() = threads;
-        *self.connected.lock().unwrap() = Some((info.guild_id, info.channel_id));
         Ok(())
     }
 
     pub async fn leave(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        *self.connected.lock().unwrap() = None;
         {
             let mut driver = self.driver.lock().await;
             driver.stop();
@@ -147,16 +176,157 @@ impl VoiceManager {
         if let Some(track) = self.mic_track.lock().unwrap().take() {
             let _ = track.stop();
         }
-        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.audio_threads.lock().unwrap());
-        for handle in handles {
-            let _ = handle.join();
-        }
-        *self.connected.lock().unwrap() = None;
+        self.stop_audio_streams();
         self.playback.lock().unwrap().reset();
+        self.mic_level.store(0f32.to_bits(), Ordering::SeqCst);
     }
 
     pub fn connected(&self) -> Option<(u64, u64)> {
         *self.connected.lock().unwrap()
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::SeqCst)
+    }
+
+    pub fn is_deafened(&self) -> bool {
+        self.deafened.load(Ordering::SeqCst)
+    }
+
+    /// Current smoothed microphone level, or zero while muted/deafened.
+    pub fn mic_level(&self) -> f32 {
+        if self.effective_mute() {
+            0.0
+        } else {
+            f32::from_bits(self.mic_level.load(Ordering::Relaxed))
+        }
+    }
+
+    pub async fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::SeqCst);
+        if muted {
+            self.mic_level.store(0f32.to_bits(), Ordering::SeqCst);
+        }
+        self.apply_mute().await;
+    }
+
+    pub async fn set_deafened(&self, deafened: bool) {
+        self.deafened.store(deafened, Ordering::SeqCst);
+        if deafened {
+            self.playback.lock().unwrap().reset();
+            self.mic_level.store(0f32.to_bits(), Ordering::SeqCst);
+        }
+        self.apply_mute().await;
+    }
+
+    pub fn devices(&self) -> VoiceDevices {
+        let host = cpal::default_host();
+        let mut input = Vec::new();
+        if let Ok(devices) = host.input_devices() {
+            for device in devices {
+                if let Ok(name) = device.name() {
+                    input.push(name);
+                }
+            }
+        }
+        let mut output = Vec::new();
+        if let Ok(devices) = host.output_devices() {
+            for device in devices {
+                if let Ok(name) = device.name() {
+                    output.push(name);
+                }
+            }
+        }
+        input.sort();
+        input.dedup();
+        output.sort();
+        output.dedup();
+        VoiceDevices {
+            input,
+            output,
+            input_selected: self.input_device.lock().unwrap().clone(),
+            output_selected: self.output_device.lock().unwrap().clone(),
+        }
+    }
+
+    /// Updates device selections. `None` leaves a direction unchanged;
+    /// `Some(None)` selects the system default.
+    pub async fn set_devices(
+        &self,
+        input: Option<Option<String>>,
+        output: Option<Option<String>>,
+    ) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Some(selection) = input {
+            *self.input_device.lock().unwrap() = selection.clone();
+            if self.connected().is_some() {
+                if let Err(error) = self.reconfigure_input(selection).await {
+                    errors.push(error);
+                }
+            }
+        }
+        if let Some(selection) = output {
+            *self.output_device.lock().unwrap() = selection.clone();
+            if self.connected().is_some() {
+                if let Err(error) = self.reconfigure_output(selection) {
+                    errors.push(error);
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    fn effective_mute(&self) -> bool {
+        self.is_muted() || self.is_deafened()
+    }
+
+    async fn apply_mute(&self) {
+        let muted = self.effective_mute();
+        self.driver.lock().await.mute(muted);
+    }
+
+    fn start_output(&self, selected: Option<String>) -> Result<(), String> {
+        let handle = spawn_output(Arc::clone(&self.playback), selected)?;
+        if let Some(old) = self.output_stream.lock().unwrap().replace(handle) {
+            old.stop.store(true, Ordering::SeqCst);
+            let _ = old.thread.join();
+        }
+        Ok(())
+    }
+
+    fn reconfigure_output(&self, selected: Option<String>) -> Result<(), String> {
+        self.start_output(selected)
+    }
+
+    async fn reconfigure_input(&self, selected: Option<String>) -> Result<(), String> {
+        let (input, handle) = spawn_microphone(Arc::clone(&self.mic_level), selected).await?;
+        let track = {
+            let mut driver = self.driver.lock().await;
+            driver.play_input(input)
+        };
+        if let Some(old) = self.mic_track.lock().unwrap().replace(track) {
+            let _ = old.stop();
+        }
+        if let Some(old) = self.mic_stream.lock().unwrap().replace(handle) {
+            old.stop.store(true, Ordering::SeqCst);
+            let _ = old.thread.join();
+        }
+        Ok(())
+    }
+
+    fn stop_audio_streams(&self) {
+        if let Some(handle) = self.output_stream.lock().unwrap().take() {
+            handle.stop.store(true, Ordering::SeqCst);
+            let _ = handle.thread.join();
+        }
+        if let Some(handle) = self.mic_stream.lock().unwrap().take() {
+            handle.stop.store(true, Ordering::SeqCst);
+            let _ = handle.thread.join();
+        }
     }
 }
 
@@ -274,12 +444,16 @@ fn write_frame(frame: &mut [f32], left: f32, right: f32) {
 
 struct VoiceTickHandler {
     playback: Arc<Mutex<Playback>>,
+    deafened: Arc<AtomicBool>,
 }
 
 #[async_trait]
 impl EventHandler for VoiceTickHandler {
     async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
         if let EventContext::VoiceTick(tick) = ctx {
+            if self.deafened.load(Ordering::SeqCst) {
+                return None;
+            }
             let mut mixed = vec![0i32; TICK_FRAMES * 2];
             for voice in tick.speaking.values() {
                 if let Some(pcm) = &voice.decoded_voice {
@@ -310,17 +484,19 @@ impl EventHandler for TrackErrorLogger {
 
 fn spawn_output(
     playback: Arc<Mutex<Playback>>,
-    stop: Arc<AtomicBool>,
-) -> Result<JoinHandle<()>, String> {
-    let handle = thread::Builder::new()
+    selected: Option<String>,
+) -> Result<AudioStreamHandle, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread = thread::Builder::new()
         .name("fonn-audio-out".to_string())
         .spawn(move || {
-            if let Err(error) = run_output(playback, Arc::clone(&stop)) {
+            if let Err(error) = run_output(playback, thread_stop, selected) {
                 eprintln!("[voice] output stream failed: {error}");
             }
         })
         .map_err(|error| error.to_string())?;
-    Ok(handle)
+    Ok(AudioStreamHandle { stop, thread })
 }
 
 /// Picks a 48kHz, at least stereo output config when the device offers one.
@@ -350,10 +526,19 @@ fn select_output_config(device: &cpal::Device) -> Result<(StreamConfig, SampleFo
     Ok((supported.config(), supported.sample_format()))
 }
 
-/// `cpal`'s default device is ALSA's `default`, which may not exist on all
-/// systems (e.g. WSLg only exposes a `pulse` device). Fall back to the first
-/// enumerated device that can report a config.
-fn usable_output_device(host: &cpal::Host) -> Option<cpal::Device> {
+fn usable_output_device(host: &cpal::Host, selected: Option<&str>) -> Option<cpal::Device> {
+    if let Some(name) = selected {
+        if let Ok(devices) = host.output_devices() {
+            for device in devices {
+                if device.name().ok().as_deref() == Some(name)
+                    && device.default_output_config().is_ok()
+                {
+                    return Some(device);
+                }
+            }
+        }
+        eprintln!("[voice] output device {name:?} unavailable, using default");
+    }
     if let Some(device) = host.default_output_device() {
         if device.default_output_config().is_ok() {
             return Some(device);
@@ -364,7 +549,19 @@ fn usable_output_device(host: &cpal::Host) -> Option<cpal::Device> {
         .find(|device| device.default_output_config().is_ok())
 }
 
-fn usable_input_device(host: &cpal::Host) -> Option<cpal::Device> {
+fn usable_input_device(host: &cpal::Host, selected: Option<&str>) -> Option<cpal::Device> {
+    if let Some(name) = selected {
+        if let Ok(devices) = host.input_devices() {
+            for device in devices {
+                if device.name().ok().as_deref() == Some(name)
+                    && device.default_input_config().is_ok()
+                {
+                    return Some(device);
+                }
+            }
+        }
+        eprintln!("[voice] input device {name:?} unavailable, using default");
+    }
     if let Some(device) = host.default_input_device() {
         if device.default_input_config().is_ok() {
             return Some(device);
@@ -375,10 +572,14 @@ fn usable_input_device(host: &cpal::Host) -> Option<cpal::Device> {
         .find(|device| device.default_input_config().is_ok())
 }
 
-fn run_output(playback: Arc<Mutex<Playback>>, stop: Arc<AtomicBool>) -> Result<(), String> {
+fn run_output(
+    playback: Arc<Mutex<Playback>>,
+    stop: Arc<AtomicBool>,
+    selected: Option<String>,
+) -> Result<(), String> {
     let host = cpal::default_host();
-    let device =
-        usable_output_device(&host).ok_or_else(|| "no usable output device".to_string())?;
+    let device = usable_output_device(&host, selected.as_deref())
+        .ok_or_else(|| "no usable output device".to_string())?;
     let (config, sample_format) = select_output_config(&device)?;
     let channels = usize::from(config.channels);
     eprintln!(
@@ -423,21 +624,28 @@ struct MicBuffer {
     data: Mutex<VecDeque<u8>>,
     ready: Condvar,
     closed: AtomicBool,
+    level: Arc<AtomicU32>,
 }
 
 impl MicBuffer {
-    fn new() -> Self {
+    fn new(level: Arc<AtomicU32>) -> Self {
         Self {
             data: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
             closed: AtomicBool::new(false),
+            level,
         }
     }
 
     fn push_mono(&self, samples: impl Iterator<Item = f32>) {
+        let mut sum = 0.0f32;
+        let mut count = 0u32;
         let mut data = self.data.lock().unwrap();
         for sample in samples {
-            data.extend(sample.clamp(-1.0, 1.0).to_le_bytes());
+            let sample = sample.clamp(-1.0, 1.0);
+            sum += sample * sample;
+            count += 1;
+            data.extend(sample.to_le_bytes());
         }
         // Keep at most two seconds so a stalled consumer cannot grow forever.
         while data.len() > VOICE_SAMPLE_RATE as usize * 4 * 2 {
@@ -445,6 +653,13 @@ impl MicBuffer {
         }
         drop(data);
         self.ready.notify_one();
+
+        if count > 0 {
+            let rms = (sum / count as f32).sqrt();
+            let previous = f32::from_bits(self.level.load(Ordering::Relaxed));
+            let level = smoothed_level(previous, rms);
+            self.level.store(level.to_bits(), Ordering::Relaxed);
+        }
     }
 
     fn push_f32(&self, samples: &[f32], channels: usize) {
@@ -471,6 +686,10 @@ impl MicBuffer {
         self.closed.store(true, Ordering::SeqCst);
         self.ready.notify_all();
     }
+}
+
+fn smoothed_level(previous: f32, rms: f32) -> f32 {
+    (previous * 0.65 + rms * 0.35).clamp(0.0, 1.0)
 }
 
 struct MicSource {
@@ -541,14 +760,24 @@ fn select_input_config(device: &cpal::Device) -> Result<(StreamConfig, SampleFor
     Ok((supported.config(), supported.sample_format()))
 }
 
-fn spawn_microphone(stop: Arc<AtomicBool>) -> Result<(Input, JoinHandle<()>), String> {
-    let buffer = Arc::new(MicBuffer::new());
-    let (ready_tx, ready_rx) = mpsc::channel();
+async fn spawn_microphone(
+    level: Arc<AtomicU32>,
+    selected: Option<String>,
+) -> Result<(Input, AudioStreamHandle), String> {
+    let buffer = Arc::new(MicBuffer::new(level));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
     let thread_buffer = Arc::clone(&buffer);
-    let handle = thread::Builder::new()
+    let thread = thread::Builder::new()
         .name("fonn-audio-in".to_string())
         .spawn(move || {
-            let outcome = run_input(Arc::clone(&thread_buffer), Arc::clone(&stop), ready_tx);
+            let outcome = run_input(
+                Arc::clone(&thread_buffer),
+                Arc::clone(&thread_stop),
+                selected,
+                ready_tx,
+            );
             if let Err(error) = outcome {
                 eprintln!("[voice] input stream failed: {error}");
             }
@@ -556,25 +785,39 @@ fn spawn_microphone(stop: Arc<AtomicBool>) -> Result<(Input, JoinHandle<()>), St
         })
         .map_err(|error| error.to_string())?;
 
-    let (sample_rate, channels) = match ready_rx.recv_timeout(Duration::from_secs(3)) {
+    let ready = tokio::time::timeout(Duration::from_secs(3), ready_rx)
+        .await
+        .map_err(|_| {
+            stop.store(true, Ordering::SeqCst);
+            "timed out waiting for the microphone".to_string()
+        })?;
+    let (sample_rate, channels) = match ready {
         Ok(Ok(values)) => values,
-        Ok(Err(error)) => return Err(error),
-        Err(_) => return Err("timed out waiting for the microphone".to_string()),
+        Ok(Err(error)) => {
+            stop.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+        Err(_) => {
+            stop.store(true, Ordering::SeqCst);
+            return Err("microphone readiness channel closed".to_string());
+        }
     };
     let source = MicSource {
         buffer: Arc::clone(&buffer),
     };
     let input = Input::from(RawAdapter::new(source, sample_rate, channels));
-    Ok((input, handle))
+    Ok((input, AudioStreamHandle { stop, thread }))
 }
 
 fn run_input(
     buffer: Arc<MicBuffer>,
     stop: Arc<AtomicBool>,
-    ready: mpsc::Sender<Result<(u32, u32), String>>,
+    selected: Option<String>,
+    ready: tokio::sync::oneshot::Sender<Result<(u32, u32), String>>,
 ) -> Result<(), String> {
     let host = cpal::default_host();
-    let device = usable_input_device(&host).ok_or_else(|| "no usable input device".to_string())?;
+    let device = usable_input_device(&host, selected.as_deref())
+        .ok_or_else(|| "no usable input device".to_string())?;
     let (config, sample_format) = select_input_config(&device)?;
     let channels = usize::from(config.channels);
     eprintln!(
@@ -606,13 +849,47 @@ fn run_input(
     .map_err(|error| error.to_string())?;
     stream.play().map_err(|error| error.to_string())?;
     // Mono: the source is downmixed before being handed to songbird.
-    ready
-        .send(Ok((config.sample_rate.0, 1)))
-        .map_err(|_| "voice input receiver went away".to_string())?;
+    let _ = ready.send(Ok((config.sample_rate.0, 1)));
 
     while !stop.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(50));
     }
     drop(stream);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoothed_level_moves_toward_the_input() {
+        let quiet = smoothed_level(0.0, 0.8);
+        assert!(quiet > 0.0 && quiet < 0.8);
+        let loud = smoothed_level(quiet, 0.8);
+        assert!(loud > quiet && loud <= 0.8);
+        assert_eq!(smoothed_level(0.5, 2.0), 1.0);
+        assert_eq!(smoothed_level(0.5, -1.0), 0.0);
+    }
+
+    #[tokio::test]
+    async fn muted_or_deafened_level_is_zero() {
+        let manager = VoiceManager::new();
+        manager.mic_level.store(0.7f32.to_bits(), Ordering::Relaxed);
+        assert!((manager.mic_level() - 0.7).abs() < f32::EPSILON);
+
+        manager.set_muted(true).await;
+        assert_eq!(manager.mic_level(), 0.0);
+
+        manager.set_muted(false).await;
+        manager.mic_level.store(0.7f32.to_bits(), Ordering::Relaxed);
+        assert!((manager.mic_level() - 0.7).abs() < f32::EPSILON);
+
+        manager.set_deafened(true).await;
+        assert_eq!(manager.mic_level(), 0.0);
+
+        manager.set_deafened(false).await;
+        manager.mic_level.store(0.7f32.to_bits(), Ordering::Relaxed);
+        assert!((manager.mic_level() - 0.7).abs() < f32::EPSILON);
+    }
 }
