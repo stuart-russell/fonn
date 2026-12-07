@@ -72,6 +72,14 @@ pub struct VoiceStateUpdatePayload {
     pub guild_id: String,
     pub user_id: String,
     pub channel_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceServerUpdatePayload {
+    pub guild_id: String,
+    pub token: String,
+    pub endpoint: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +97,7 @@ pub enum GatewayEvent {
     PresenceInit(Vec<PresenceUpdatePayload>),
     PresenceUpdate(PresenceUpdatePayload),
     VoiceStateUpdate(VoiceStateUpdatePayload),
+    VoiceServerUpdate(VoiceServerUpdatePayload),
     MembersReady(MembersReadyPayload),
     GuildFoldersUpdated(Vec<fonn_http::GuildFolder>),
     Notification(NotificationEvent),
@@ -219,6 +228,29 @@ impl Gateway {
                 "since": 0,
                 "activities": [],
                 "afk": false
+            }
+        });
+        let _ = self
+            .inner
+            .outbound
+            .send(WsMessage::Text(request.to_string().into()));
+    }
+
+    pub async fn update_voice_state(
+        &self,
+        guild_id: &str,
+        channel_id: Option<&str>,
+        self_mute: bool,
+        self_deaf: bool,
+    ) {
+        let request = serde_json::json!({
+            "op": 4,
+            "d": {
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "self_mute": self_mute,
+                "self_deaf": self_deaf,
+                "self_video": false
             }
         });
         let _ = self
@@ -587,6 +619,13 @@ async fn run_connection(
                                     &inner,
                                     data.get("d").unwrap_or(&Value::Null),
                                 );
+                            }
+                            Some("VOICE_SERVER_UPDATE") => {
+                                if let Some(payload) =
+                                    parse_voice_server_update(data.get("d").unwrap_or(&Value::Null))
+                                {
+                                    inner.sink.emit(GatewayEvent::VoiceServerUpdate(payload));
+                                }
                             }
                             Some("MESSAGE_UPDATE") => {
                                 handle_message_update(
@@ -1019,6 +1058,18 @@ fn parse_voice_state_update(data: &Value) -> Option<VoiceStateUpdatePayload> {
             .get("channel_id")
             .and_then(|v| v.as_str())
             .map(String::from),
+        session_id: data
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    })
+}
+
+fn parse_voice_server_update(data: &Value) -> Option<VoiceServerUpdatePayload> {
+    Some(VoiceServerUpdatePayload {
+        guild_id: data.get("guild_id")?.as_str()?.to_string(),
+        token: data.get("token")?.as_str()?.to_string(),
+        endpoint: data.get("endpoint")?.as_str()?.to_string(),
     })
 }
 
@@ -1988,14 +2039,33 @@ mod tests {
 
     #[test]
     fn parse_voice_state_update_reads_join_and_leave() {
-        let join = serde_json::json!({ "guild_id": "42", "user_id": "1", "channel_id": "10" });
+        let join = serde_json::json!({
+            "guild_id": "42",
+            "user_id": "1",
+            "channel_id": "10",
+            "session_id": "session"
+        });
         let payload = parse_voice_state_update(&join).unwrap();
         assert_eq!(payload.guild_id, "42");
         assert_eq!(payload.user_id, "1");
         assert_eq!(payload.channel_id.as_deref(), Some("10"));
+        assert_eq!(payload.session_id.as_deref(), Some("session"));
         let leave = serde_json::json!({ "guild_id": "42", "user_id": "1", "channel_id": null });
         let payload = parse_voice_state_update(&leave).unwrap();
         assert_eq!(payload.channel_id, None);
+    }
+
+    #[test]
+    fn parse_voice_server_update_reads_token_and_endpoint() {
+        let data = serde_json::json!({
+            "guild_id": "42",
+            "token": "voice-token",
+            "endpoint": "wss://voice.example"
+        });
+        let payload = parse_voice_server_update(&data).unwrap();
+        assert_eq!(payload.guild_id, "42");
+        assert_eq!(payload.token, "voice-token");
+        assert_eq!(payload.endpoint, "wss://voice.example");
     }
 
     #[test]

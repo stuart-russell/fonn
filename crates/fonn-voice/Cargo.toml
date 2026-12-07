@@ -1,0 +1,9 @@
+[package]
+name = "fonn-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+songbird = { version = "0.6.1", default-features = false, features = ["driver", "receive", "gateway", "tungstenite", "rustls"] }
+tokio.workspace = true

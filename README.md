@@ -78,6 +78,7 @@ See `docs/protocol.md`.
 ## Status
 
 Extracted from Chord. The engine currently supports auth/session, gateway
-events, home/channels/messages, friends, DMs, presence and the full admin
-surface through the `rest.request` escape hatch. Rust, Python and C clients are
-included. Voice, video, Activities and RPC follow in later milestones.
+events, home/channels/messages, friends, DMs, presence, voice join/leave and the
+full admin surface through the `rest.request` escape hatch. Rust, Python and C
+clients are included. Microphone/receive audio, video, Activities and RPC follow
+in later milestones.

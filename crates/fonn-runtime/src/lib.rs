@@ -18,6 +18,7 @@ use fonn_model::{
     ChannelSummary, DmSummary, FriendSummary, HomeData, Message, Presence, ServerSummary,
 };
 use fonn_store::Cache;
+use fonn_voice::{VoiceConnectionInfo, VoiceManager};
 
 const SESSION_ACCOUNT: &str = "discord-token";
 
@@ -32,6 +33,18 @@ pub enum RuntimeEvent {
     PresenceInit(Vec<fonn_gateway::PresenceUpdatePayload>),
     PresenceUpdate(fonn_gateway::PresenceUpdatePayload),
     VoiceStateUpdate(fonn_gateway::VoiceStateUpdatePayload),
+    VoiceServerUpdate(fonn_gateway::VoiceServerUpdatePayload),
+    VoiceConnected {
+        guild_id: String,
+        channel_id: String,
+    },
+    VoiceDisconnected {
+        guild_id: String,
+    },
+    VoiceError {
+        guild_id: String,
+        message: String,
+    },
     MembersReady(fonn_gateway::MembersReadyPayload),
     GuildFoldersUpdated(Vec<fonn_http::GuildFolder>),
     ServersUpdated(Vec<ServerSummary>),
@@ -56,6 +69,28 @@ pub struct RuntimeConfig {
     pub event_sink: Arc<dyn EventSink>,
 }
 
+enum VoiceSignal {
+    Join {
+        guild_id: String,
+        channel_id: String,
+        user_id: String,
+    },
+    State(fonn_gateway::VoiceStateUpdatePayload),
+    Server(fonn_gateway::VoiceServerUpdatePayload),
+    Leave {
+        guild_id: String,
+    },
+}
+
+struct PendingVoice {
+    guild_id: String,
+    channel_id: String,
+    user_id: String,
+    session_id: Option<String>,
+    token: Option<String>,
+    endpoint: Option<String>,
+}
+
 struct Session {
     token: String,
     user_id: Option<String>,
@@ -70,6 +105,7 @@ struct RuntimeInner {
     gateway: AsyncMutex<Option<Arc<Gateway>>>,
     cache: Cache,
     folders_sync: AsyncMutex<()>,
+    voice_tx: tokio::sync::mpsc::UnboundedSender<VoiceSignal>,
     sink: Arc<dyn fonn_gateway::EventSink>,
     store_sink: Arc<dyn fonn_store::EventSink>,
 }
@@ -85,9 +121,17 @@ impl Runtime {
             .await
             .map_err(|e| LoginError::Other(format!("cache open failed: {e}")))?;
         let state = Arc::new(GatewayState::new());
+        let (voice_tx, voice_rx) = tokio::sync::mpsc::unbounded_channel();
+        let voice = Arc::new(VoiceManager::new());
         let events = Arc::new(RuntimeEventSink {
             sink: Arc::clone(&config.event_sink),
+            voice_tx: voice_tx.clone(),
         });
+        tokio::spawn(voice_task(
+            voice_rx,
+            Arc::clone(&voice),
+            Arc::clone(&config.event_sink),
+        ));
         let token_path = config.data_dir.join("session.token");
         Ok(Runtime {
             inner: Arc::new(RuntimeInner {
@@ -99,6 +143,7 @@ impl Runtime {
                 gateway: AsyncMutex::new(None),
                 cache,
                 folders_sync: AsyncMutex::new(()),
+                voice_tx,
                 sink: events.clone(),
                 store_sink: events,
             }),
@@ -292,6 +337,39 @@ impl Runtime {
         }
     }
 
+    pub async fn join_voice(&self, guild_id: &str, channel_id: &str) -> Result<(), String> {
+        let user_id = self
+            .ensure_user_id()
+            .await
+            .ok_or_else(|| "not logged in".to_string())?;
+        let _ = self.inner.voice_tx.send(VoiceSignal::Join {
+            guild_id: guild_id.to_string(),
+            channel_id: channel_id.to_string(),
+            user_id,
+        });
+        let gateway = self.inner.gateway.lock().await;
+        let Some(gateway) = gateway.as_ref() else {
+            return Err("gateway is not connected".to_string());
+        };
+        gateway
+            .update_voice_state(guild_id, Some(channel_id), false, false)
+            .await;
+        Ok(())
+    }
+
+    pub async fn leave_voice(&self, guild_id: &str) -> Result<(), String> {
+        let gateway = self.inner.gateway.lock().await;
+        if let Some(gateway) = gateway.as_ref() {
+            gateway
+                .update_voice_state(guild_id, None, false, false)
+                .await;
+        }
+        let _ = self.inner.voice_tx.send(VoiceSignal::Leave {
+            guild_id: guild_id.to_string(),
+        });
+        Ok(())
+    }
+
     pub async fn set_channel(
         &self,
         channel_id: Option<String>,
@@ -349,6 +427,7 @@ async fn start_gateway(inner: &Arc<RuntimeInner>, token: &str) {
 
 struct RuntimeEventSink {
     sink: Arc<dyn EventSink>,
+    voice_tx: tokio::sync::mpsc::UnboundedSender<VoiceSignal>,
 }
 
 impl fonn_gateway::EventSink for RuntimeEventSink {
@@ -360,7 +439,14 @@ impl fonn_gateway::EventSink for RuntimeEventSink {
             GatewayEvent::MessageDeleteBulk(payload) => RuntimeEvent::MessageDeleteBulk(payload),
             GatewayEvent::PresenceInit(payload) => RuntimeEvent::PresenceInit(payload),
             GatewayEvent::PresenceUpdate(payload) => RuntimeEvent::PresenceUpdate(payload),
-            GatewayEvent::VoiceStateUpdate(payload) => RuntimeEvent::VoiceStateUpdate(payload),
+            GatewayEvent::VoiceStateUpdate(payload) => {
+                let _ = self.voice_tx.send(VoiceSignal::State(payload.clone()));
+                RuntimeEvent::VoiceStateUpdate(payload)
+            }
+            GatewayEvent::VoiceServerUpdate(payload) => {
+                let _ = self.voice_tx.send(VoiceSignal::Server(payload.clone()));
+                RuntimeEvent::VoiceServerUpdate(payload)
+            }
             GatewayEvent::MembersReady(payload) => RuntimeEvent::MembersReady(payload),
             GatewayEvent::GuildFoldersUpdated(payload) => {
                 RuntimeEvent::GuildFoldersUpdated(payload)
@@ -369,6 +455,115 @@ impl fonn_gateway::EventSink for RuntimeEventSink {
         };
         self.sink.emit(event);
     }
+}
+
+async fn voice_task(
+    mut signals: tokio::sync::mpsc::UnboundedReceiver<VoiceSignal>,
+    voice: Arc<VoiceManager>,
+    sink: Arc<dyn EventSink>,
+) {
+    let mut pending: Option<PendingVoice> = None;
+    while let Some(signal) = signals.recv().await {
+        match signal {
+            VoiceSignal::Join {
+                guild_id,
+                channel_id,
+                user_id,
+            } => {
+                pending = Some(PendingVoice {
+                    guild_id,
+                    channel_id,
+                    user_id,
+                    session_id: None,
+                    token: None,
+                    endpoint: None,
+                });
+            }
+            VoiceSignal::State(payload) => {
+                if let Some(pending) = pending.as_mut() {
+                    if pending.guild_id == payload.guild_id && pending.user_id == payload.user_id {
+                        if let Some(session_id) = payload.session_id {
+                            pending.session_id = Some(session_id);
+                        }
+                        if let Some(channel_id) = payload.channel_id {
+                            pending.channel_id = channel_id;
+                        }
+                    }
+                }
+                try_voice_connect(&mut pending, &voice, &sink).await;
+            }
+            VoiceSignal::Server(payload) => {
+                if let Some(pending) = pending.as_mut() {
+                    if pending.guild_id == payload.guild_id {
+                        pending.token = Some(payload.token);
+                        pending.endpoint = Some(payload.endpoint);
+                    }
+                }
+                try_voice_connect(&mut pending, &voice, &sink).await;
+            }
+            VoiceSignal::Leave { guild_id } => {
+                if pending
+                    .as_ref()
+                    .map(|pending| pending.guild_id == guild_id)
+                    .unwrap_or(false)
+                {
+                    pending = None;
+                }
+                voice.leave().await;
+                sink.emit(RuntimeEvent::VoiceDisconnected { guild_id });
+            }
+        }
+    }
+}
+
+async fn try_voice_connect(
+    pending: &mut Option<PendingVoice>,
+    voice: &VoiceManager,
+    sink: &Arc<dyn EventSink>,
+) {
+    let Some(pending_voice) = pending.as_ref() else {
+        return;
+    };
+    let (Some(session_id), Some(token), Some(endpoint)) = (
+        pending_voice.session_id.clone(),
+        pending_voice.token.clone(),
+        pending_voice.endpoint.clone(),
+    ) else {
+        return;
+    };
+    let guild_id = pending_voice.guild_id.clone();
+    let channel_id = pending_voice.channel_id.clone();
+    let user_id = pending_voice.user_id.clone();
+    let (Ok(guild), Ok(channel), Ok(user)) = (
+        guild_id.parse::<u64>(),
+        channel_id.parse::<u64>(),
+        user_id.parse::<u64>(),
+    ) else {
+        sink.emit(RuntimeEvent::VoiceError {
+            guild_id,
+            message: "voice ids were not snowflakes".to_string(),
+        });
+        *pending = None;
+        return;
+    };
+
+    let info = VoiceConnectionInfo {
+        guild_id: guild,
+        channel_id: channel,
+        session_id,
+        token,
+        endpoint,
+        user_id: user,
+    };
+    let result = voice.join(info).await;
+    match result {
+        Ok(()) => sink.emit(RuntimeEvent::VoiceConnected {
+            guild_id,
+            channel_id,
+        }),
+        Err(message) => sink.emit(RuntimeEvent::VoiceError { guild_id, message }),
+    }
+    *pending = None;
 }
 
 impl fonn_store::EventSink for RuntimeEventSink {

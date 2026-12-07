@@ -35,6 +35,8 @@ If the engine was started with `--token`, the same token must be supplied in
 | `dm.list` | — | `DmSummary[]` |
 | `dm.create` | `recipient_id` | `DmSummary` |
 | `status.set` | `status` (`online`, `idle`, `dnd`, `offline`, `invisible`) | `{"ok":true}` |
+| `voice.join` | `guild_id`, `channel_id` | `{"ok":true}` |
+| `voice.leave` | `guild_id` | `{"ok":true}` |
 | `rest.request` | `method`, `path`, optional `body` | raw JSON result |
 | `subscribe` | `topics` | `{"subscribed":true}` (events are broadcast to every connection) |
 
@@ -63,6 +65,7 @@ Events are pushed to every connected client:
 
 Event names: `message.create`, `message.update`, `message.delete`,
 `message.delete_bulk`, `presence.init`, `presence.update`, `voice.state`,
+`voice.server_update`, `voice.connected`, `voice.disconnected`, `voice.error`,
 `members.ready`, `guild_folders.updated`, `servers.updated`, `notification`.
 
 ## Versioning

@@ -48,6 +48,21 @@ impl EventSink for EngineSink {
             RuntimeEvent::PresenceInit(payload) => ("presence.init", to_json(payload)),
             RuntimeEvent::PresenceUpdate(payload) => ("presence.update", to_json(payload)),
             RuntimeEvent::VoiceStateUpdate(payload) => ("voice.state", to_json(payload)),
+            RuntimeEvent::VoiceServerUpdate(payload) => ("voice.server_update", to_json(payload)),
+            RuntimeEvent::VoiceConnected {
+                guild_id,
+                channel_id,
+            } => (
+                "voice.connected",
+                json!({ "guild_id": guild_id, "channel_id": channel_id }),
+            ),
+            RuntimeEvent::VoiceDisconnected { guild_id } => {
+                ("voice.disconnected", json!({ "guild_id": guild_id }))
+            }
+            RuntimeEvent::VoiceError { guild_id, message } => (
+                "voice.error",
+                json!({ "guild_id": guild_id, "message": message }),
+            ),
             RuntimeEvent::MembersReady(payload) => ("members.ready", to_json(payload)),
             RuntimeEvent::GuildFoldersUpdated(payload) => {
                 ("guild_folders.updated", to_json(payload))
@@ -360,6 +375,35 @@ async fn handle_request(
                     runtime.set_status(presence).await;
                     Ok(json!({ "ok": true }))
                 }
+                Err(error) => Err(error),
+            }
+        }
+        "voice.join" => {
+            #[derive(Deserialize)]
+            struct VoiceJoinParams {
+                guild_id: String,
+                channel_id: String,
+            }
+            match parse::<VoiceJoinParams>(params) {
+                Ok(voice) => runtime
+                    .join_voice(&voice.guild_id, &voice.channel_id)
+                    .await
+                    .map(|_| json!({ "ok": true }))
+                    .map_err(|error| ("voice".to_string(), error)),
+                Err(error) => Err(error),
+            }
+        }
+        "voice.leave" => {
+            #[derive(Deserialize)]
+            struct VoiceLeaveParams {
+                guild_id: String,
+            }
+            match parse::<VoiceLeaveParams>(params) {
+                Ok(voice) => runtime
+                    .leave_voice(&voice.guild_id)
+                    .await
+                    .map(|_| json!({ "ok": true }))
+                    .map_err(|error| ("voice".to_string(), error)),
                 Err(error) => Err(error),
             }
         }
