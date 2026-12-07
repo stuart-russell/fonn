@@ -1,0 +1,14 @@
+[package]
+name = "fonn-example-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fonn-example-rust"
+path = "src/main.rs"
+
+[dependencies]
+fonn-client = { path = "../../crates/fonn-client" }
+serde_json.workspace = true
+tokio.workspace = true

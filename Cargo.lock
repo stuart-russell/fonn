@@ -800,6 +800,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fonn-example-rust"
+version = "0.0.1"
+dependencies = [
+ "fonn-client",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "fonn-gateway"
 version = "0.0.1"
 dependencies = [

@@ -30,6 +30,27 @@ cargo build -p fonn-engine -p fonn-cli
 mobile app. For a headless engine, the session token is stored in the OS
 keyring when available, with a `0600` file fallback under the data directory.
 
+## Frontends
+
+Three small clients show the same protocol from different languages:
+
+```bash
+# Rust (uses fonn-client directly)
+cargo run -p fonn-example-rust -- /tmp/fonn.sock
+
+# Python
+python -m pip install -e bindings/python
+python examples/python-minimal/main.py /tmp/fonn.sock
+
+# C
+cmake -S bindings/c -B bindings/c/build
+cmake --build bindings/c/build
+./bindings/c/build/fonn-c-example /tmp/fonn.sock
+```
+
+The Python and C clients are intentionally small; they are reference
+implementations for frontend developers, not full-featured Discord clients.
+
 ## Protocol
 
 The engine speaks newline-delimited JSON over a Unix socket, Windows named pipe
@@ -57,5 +78,6 @@ See `docs/protocol.md`.
 ## Status
 
 Extracted from Chord. The engine currently supports auth/session, gateway
-events, home/channels/messages, friends, DMs and presence. Voice, video,
-Activities, RPC and the remaining admin surface follow in later milestones.
+events, home/channels/messages, friends, DMs and presence. Rust, Python and C
+clients are included. Voice, video, Activities, RPC and the remaining admin
+surface follow in later milestones.

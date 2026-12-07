@@ -4,3 +4,7 @@
 **/*.db-wal
 .env
 .DS_Store
+bindings/c/build/
+__pycache__/
+*.pyc
+.pytest_cache/
