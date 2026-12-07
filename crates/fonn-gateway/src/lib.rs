@@ -16,8 +16,9 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use fonn_http::{
     avatar_url, client_fingerprint, current_fingerprint, guild_folders_from_base64, official_ua,
-    presence_from_status, super_properties, Message, MessageKind, Presence,
+    presence_from_status, super_properties,
 };
+use fonn_model::{Message, MessageKind, Presence};
 pub use fonn_state::{GatewayState, MemberSummary};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;

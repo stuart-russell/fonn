@@ -7,6 +7,13 @@ use base64::{engine::general_purpose, Engine as _};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
+pub use fonn_model::{
+    AccountDetails, AuditEntry, AuditLogPage, Author, BanSummary, ChannelKind, ChannelSummary,
+    CurrentUser, DmKind, DmSummary, FriendSummary, GuildFolder, HomeData, IconChange,
+    InviteSummary, MemberSummary, Message, MessageKind, Presence, ProfileDetails, RoleSummary,
+    ServerAccess, ServerInvite, ServerOverview, ServerSummary,
+};
+
 pub const DISCORD_API: &str = "https://discord.com/api/v9";
 
 const DISCORD_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9257 Chrome/148.0.7778.280 Electron/42.11.1 Safari/537.36";
@@ -171,68 +178,6 @@ impl std::fmt::Display for LoginError {
 
 impl std::error::Error for LoginError {}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CurrentUser {
-    pub id: String,
-    pub name: String,
-    pub avatar_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServerSummary {
-    pub id: String,
-    pub name: String,
-    pub icon_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HomeData {
-    pub user: CurrentUser,
-    pub servers: Vec<ServerSummary>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ChannelKind {
-    Text,
-    Voice,
-    Category,
-    Other,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChannelSummary {
-    pub id: String,
-    pub name: String,
-    pub kind: ChannelKind,
-    pub parent_id: Option<String>,
-    pub position: i32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Author {
-    pub id: String,
-    pub name: String,
-    pub avatar_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MessageKind {
-    Default,
-    System,
-    Hidden,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Message {
-    pub id: String,
-    pub channel_id: String,
-    pub author: Author,
-    pub content: String,
-    pub timestamp: String,
-    pub edited_timestamp: Option<String>,
-    pub kind: MessageKind,
-}
-
 fn resolve_message(message_type: i64, author: &str, content: String) -> (MessageKind, String) {
     let notice = |text: String| (MessageKind::System, text);
     match message_type {
@@ -260,44 +205,6 @@ fn resolve_message(message_type: i64, author: &str, content: String) -> (Message
         _ if content.trim().is_empty() => (MessageKind::Hidden, String::new()),
         _ => (MessageKind::Default, content),
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Presence {
-    Online,
-    Idle,
-    Dnd,
-    Offline,
-    Invisible,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FriendSummary {
-    pub id: String,
-    pub name: String,
-    pub avatar_url: Option<String>,
-    pub presence: Presence,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DmKind {
-    Direct,
-    Group,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DmSummary {
-    pub id: String,
-    pub name: String,
-    pub avatar_url: Option<String>,
-    pub kind: DmKind,
-    pub recipient_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServerInvite {
-    pub code: String,
-    pub url: String,
 }
 
 const CDN_BASE: &str = "https://cdn.discordapp.com";
@@ -417,18 +324,6 @@ pub async fn fetch_user(token: &str) -> Result<CurrentUser, LoginError> {
     fetch_current_user(&client, token).await
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccountDetails {
-    pub id: String,
-    pub username: String,
-    pub global_name: Option<String>,
-    pub discriminator: Option<String>,
-    pub avatar_url: Option<String>,
-    pub email: Option<String>,
-    pub verified: Option<bool>,
-    pub phone: Option<String>,
-}
-
 fn parse_account_details(value: &serde_json::Value) -> AccountDetails {
     let id = value
         .get("id")
@@ -488,12 +383,6 @@ pub async fn fetch_account_details(token: &str) -> Result<AccountDetails, LoginE
     }
     let body: serde_json::Value = resp.json().await.map_err(|_| LoginError::Network)?;
     Ok(parse_account_details(&body))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProfileDetails {
-    pub about_me: Option<String>,
-    pub accent_color: Option<u32>,
 }
 
 fn parse_profile_details(value: &serde_json::Value) -> ProfileDetails {
@@ -1474,13 +1363,6 @@ const PERM_CREATE_INSTANT_INVITE: u64 = 1 << 0;
 const PERM_ADMINISTRATOR: u64 = 1 << 3;
 const PERM_MANAGE_GUILD: u64 = 1 << 5;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServerAccess {
-    pub can_manage: bool,
-    pub is_owner: bool,
-    pub highest_role_position: Option<i32>,
-}
-
 fn bits_allow(bits: u64, permission: u64) -> bool {
     bits & PERM_ADMINISTRATOR != 0 || bits & permission != 0
 }
@@ -1572,12 +1454,6 @@ pub async fn get_server_access(
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServerOverview {
-    pub name: String,
-    pub icon_url: Option<String>,
-}
-
 fn parse_server_overview(guild_id: &str, value: &serde_json::Value) -> ServerOverview {
     ServerOverview {
         name: value
@@ -1602,18 +1478,6 @@ pub async fn get_server_settings(
     )
     .await?;
     Ok(parse_server_overview(guild_id, &body))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RoleSummary {
-    pub id: String,
-    pub name: String,
-    pub color: Option<u32>,
-    pub position: i32,
-    pub permissions: String,
-    pub managed: bool,
-    pub hoist: bool,
-    pub mentionable: bool,
 }
 
 fn parse_role(value: &serde_json::Value) -> RoleSummary {
@@ -1654,22 +1518,6 @@ fn parse_role(value: &serde_json::Value) -> RoleSummary {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MemberSummary {
-    pub id: String,
-    pub name: String,
-    pub avatar_url: Option<String>,
-    pub roles: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BanSummary {
-    pub id: String,
-    pub name: String,
-    pub avatar_url: Option<String>,
-    pub reason: Option<String>,
-}
-
 fn parse_ban(value: &serde_json::Value) -> BanSummary {
     let user = value.get("user").unwrap_or(value);
     let id = user
@@ -1688,17 +1536,6 @@ fn parse_ban(value: &serde_json::Value) -> BanSummary {
             .filter(|reason| !reason.is_empty())
             .map(String::from),
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InviteSummary {
-    pub code: String,
-    pub url: String,
-    pub inviter_name: Option<String>,
-    pub channel_name: Option<String>,
-    pub uses: u32,
-    pub max_uses: u32,
-    pub expires_at: Option<String>,
 }
 
 fn parse_invite(value: &serde_json::Value) -> InviteSummary {
@@ -1727,22 +1564,6 @@ fn parse_invite(value: &serde_json::Value) -> InviteSummary {
             .and_then(|v| v.as_str())
             .map(String::from),
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuditEntry {
-    pub id: String,
-    pub actor_name: String,
-    pub actor_avatar_url: Option<String>,
-    pub action: String,
-    pub target: Option<String>,
-    pub timestamp: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuditLogPage {
-    pub entries: Vec<AuditEntry>,
-    pub has_more: bool,
 }
 
 fn audit_action_label(action_type: i64) -> String {
@@ -1874,14 +1695,6 @@ fn parse_audit_log(body: &serde_json::Value, page_size: usize) -> AuditLogPage {
     AuditLogPage { entries, has_more }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum IconChange {
-    Unchanged,
-    Set(String),
-    Remove,
-}
-
 fn server_update_body(name: &str, icon: &IconChange) -> serde_json::Value {
     let mut body = serde_json::json!({ "name": name });
     match icon {
@@ -1921,14 +1734,6 @@ pub async fn update_server_settings(
 const PRELOADED_SETTINGS_URL: &str = "https://discord.com/api/v9/users/@me/settings-proto/1";
 pub const FOLDERS_CONFLICT_MESSAGE: &str =
     "Your server folders changed on another client. The change was not saved.";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GuildFolder {
-    pub id: Option<String>,
-    pub name: Option<String>,
-    pub color: Option<u32>,
-    pub guild_ids: Vec<String>,
-}
 
 pub fn guild_folders_from_base64(
     encoded: &str,

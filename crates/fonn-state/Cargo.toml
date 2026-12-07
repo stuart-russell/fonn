@@ -5,5 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-fonn-http = { path = "../fonn-http" }
+fonn-model = { path = "../fonn-model" }
 serde.workspace = true

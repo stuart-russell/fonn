@@ -12,8 +12,10 @@ use fonn_auth::{
 use fonn_gateway::{Gateway, GatewayEvent, GatewayState};
 use fonn_http::{
     clear_fingerprint, create_dm_channel, ensure_fingerprint, fetch_dm_channels, fetch_friends,
-    fetch_messages, fetch_user, send_message, ChannelSummary, DmSummary, FriendSummary, HomeData,
-    Message, Presence, ServerSummary,
+    fetch_messages, fetch_user, send_message,
+};
+use fonn_model::{
+    ChannelSummary, DmSummary, FriendSummary, HomeData, Message, Presence, ServerSummary,
 };
 use fonn_store::Cache;
 

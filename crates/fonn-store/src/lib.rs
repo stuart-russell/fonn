@@ -4,9 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
-use fonn_http::{
-    fetch_channels, fetch_servers, ChannelKind, ChannelSummary, LoginError, ServerSummary,
-};
+use fonn_http::{fetch_channels, fetch_servers, LoginError};
+use fonn_model::{ChannelKind, ChannelSummary, ServerSummary};
 
 /// Events emitted by the cache while refreshing in the background.
 pub trait EventSink: Send + Sync {

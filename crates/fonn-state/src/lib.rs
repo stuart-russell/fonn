@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, RwLock};
 
-use fonn_http::Presence;
+use fonn_model::Presence;
 use serde::{Deserialize, Serialize};
 
 /// A lightweight member identity used by gateway events and member lists.

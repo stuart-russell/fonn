@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 fonn-http = { path = "../fonn-http" }
+fonn-model = { path = "../fonn-model" }
 fonn-state = { path = "../fonn-state" }
 serde.workspace = true
 serde_json.workspace = true

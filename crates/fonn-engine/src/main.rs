@@ -12,7 +12,8 @@ use tokio::net::TcpListener;
 use tokio::net::UnixListener;
 use tokio::sync::broadcast;
 
-use fonn_http::{CaptchaSolution, LoginError, Presence};
+use fonn_http::{CaptchaSolution, LoginError};
+use fonn_model::Presence;
 use fonn_protocol::{Event, HelloParams, HelloResult, Request, Response, PROTOCOL_VERSION};
 use fonn_runtime::{EventSink, Runtime, RuntimeConfig, RuntimeEvent};
 
