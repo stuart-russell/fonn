@@ -41,6 +41,12 @@ If the engine was started with `--token`, the same token must be supplied in
 | `voice.deafen` | `deafened` (bool) | `{"ok":true}` |
 | `voice.devices` | — | `{input, output, input_selected, output_selected}` |
 | `voice.set_devices` | optional `input`, optional `output` (string or null) | `{"ok":true}` |
+| `stream.sources` | — | `ShareSource[]` |
+| `stream.start` | `source_id`, `width`, `height`, `fps`, optional `bitrate` | `{"ok":true}` |
+| `stream.stop` | — | `{"ok":true}` |
+| `stream.watch` | `stream_key` | `{"ok":true}` |
+| `stream.unwatch` | `stream_key` | `{"ok":true}` |
+| `stream.pause` | `stream_key`, `paused` (bool) | `{"ok":true}` |
 | `rpc.status` | — | `{enabled, path, error}` |
 | `rpc.activity` | — | `{activity}` (the active Rich Presence or null) |
 | `rpc.set_enabled` | `enabled` (bool) | `{ok, status}` |
@@ -96,6 +102,49 @@ push-to-talk, and `AUTHORIZE` remain unsupported. Errors use the RPC error event
 with codes `4000`, `4002`, `4003`, `4004`, `4005`, `4006`, `4009`, `5000`, and
 `5003` (force required).
 
+### Screenshare
+
+`stream.sources` returns the shareable screens and windows:
+
+```json
+[{"id":"monitor:33","kind":"screen","name":"Display 1","app_name":null,
+  "width":1920,"height":1080,"requires_picker":false}]
+```
+
+On Wayland the list is a single `portal` source whose name is "Choose a screen
+or window": the desktop's ScreenCast picker chooses the source, because a
+client cannot enumerate other applications' windows. `requires_picker` is true
+for that source.
+
+`stream.start` requires the user to be connected to a voice channel. A
+`width` or `height` of `0` uses the source's own size; other values are treated
+as a maximum and never enlarge the source. Presets are 480p, 720p, 1080p,
+1440p, and Source at 15, 30, or 60 fps. `bitrate` is optional; the engine
+chooses a cap from the encoded height. Capture and the platform permission
+prompt happen before the stream is announced, so cancelling the picker starts
+nothing.
+
+`stream.watch` watches a member's stream in the current call. `stream_key`
+uses Discord's `guild:<guild>:<channel>:<user>` (or `call:<channel>:<user>`)
+form. `stream.pause` pauses or resumes playback; the stream connection stays
+open.
+
+The engine emits `stream.frame` at up to 30 frames per second while sharing or
+watching:
+
+```json
+{"stream_key":"guild:1:2:3","user_id":"3","width":960,"height":540,
+ "jpeg_base64":"/9j/4AAQ…"}
+```
+
+The JPEG is a preview; the full-resolution video is never sent over the engine
+protocol. Video only: stream audio sharing is a follow-up.
+
+On Linux, capture uses `xcap`, which needs PipeWire development headers and
+libclang at build time (for the Wayland path). Wayland also needs a desktop
+with the ScreenCast portal. X11 and WSLg sessions fall back to an image loop
+when the recording extensions are unavailable.
+
 `rest.request` is the escape hatch for the admin surface (roles, bans, invites,
 server settings, audit log, etc.). `path` must be a relative Discord API path
 such as `/guilds/123/roles`; absolute URLs are rejected so a frontend can never
@@ -122,8 +171,12 @@ Events are pushed to every connected client:
 Event names: `message.create`, `message.update`, `message.delete`,
 `message.delete_bulk`, `presence.init`, `presence.update`, `voice.state`,
 `voice.server_update`, `voice.connected`, `voice.disconnected`, `voice.error`,
-`voice.self_state`, `voice.mic_level`, `rpc.status`, `rpc.activity`,
-`members.ready`, `guild_folders.updated`, `servers.updated`, `notification`.
+`voice.self_state`, `voice.mic_level`, `stream.create`, `stream.update`,
+`stream.delete`, `stream.server_update`, `stream.share_started`,
+`stream.share_stopped`, `stream.viewers`, `stream.watch_started`,
+`stream.watch_stopped`, `stream.frame`, `stream.error`, `rpc.status`,
+`rpc.activity`, `members.ready`, `guild_folders.updated`, `servers.updated`,
+`notification`.
 
 `rpc.status` reports `{enabled, path, error}` when the Rich Presence listener
 starts, stops, or cannot bind. `rpc.activity` reports `{activity}` whenever the

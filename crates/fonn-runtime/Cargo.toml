@@ -13,6 +13,7 @@ fonn-state = { path = "../fonn-state" }
 fonn-store = { path = "../fonn-store" }
 fonn-voice = { path = "../fonn-voice" }
 fonn-rpc = { path = "../fonn-rpc" }
+fonn-stream = { path = "../fonn-stream" }
 async-trait = "0.1"
 serde.workspace = true
 serde_json.workspace = true

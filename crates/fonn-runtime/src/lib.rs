@@ -28,6 +28,11 @@ use fonn_rpc::{
     RpcVoiceSettingsUpdate,
 };
 use fonn_store::Cache;
+use fonn_stream::{
+    ShareContext, ShareOptions, ShareSource, StreamEvent as FonnStreamEvent, StreamManager,
+    StreamSignal, StreamUpdate, WatchContext,
+};
+pub use fonn_stream::{ShareOptions as StreamShareOptions, ShareSource as StreamSource};
 pub use fonn_voice::VoiceDevices;
 use fonn_voice::{VoiceConnectionInfo, VoiceEvent, VoiceManager};
 
@@ -45,6 +50,43 @@ pub enum RuntimeEvent {
     PresenceUpdate(fonn_gateway::PresenceUpdatePayload),
     VoiceStateUpdate(fonn_gateway::VoiceStateUpdatePayload),
     VoiceServerUpdate(fonn_gateway::VoiceServerUpdatePayload),
+    StreamCreate(fonn_gateway::StreamCreatePayload),
+    StreamUpdate(fonn_gateway::StreamUpdatePayload),
+    StreamDelete(fonn_gateway::StreamDeletePayload),
+    StreamServerUpdate(fonn_gateway::StreamServerUpdatePayload),
+    StreamShareStarted {
+        stream_key: String,
+        source: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    StreamShareStopped {
+        stream_key: String,
+    },
+    StreamViewers {
+        stream_key: String,
+        viewers: u32,
+    },
+    StreamWatchStarted {
+        stream_key: String,
+        user_id: String,
+        codec: String,
+    },
+    StreamWatchStopped {
+        stream_key: String,
+    },
+    StreamFrame {
+        stream_key: String,
+        user_id: String,
+        width: u32,
+        height: u32,
+        jpeg_base64: String,
+    },
+    StreamError {
+        stream_key: Option<String>,
+        message: String,
+    },
     VoiceConnected {
         guild_id: String,
         channel_id: String,
@@ -125,6 +167,8 @@ struct PendingVoice {
 struct VoiceSelfState {
     guild_id: Option<String>,
     channel_id: Option<String>,
+    session_id: Option<String>,
+    user_id: Option<String>,
     muted: bool,
     deafened: bool,
 }
@@ -197,6 +241,7 @@ struct RuntimeInner {
     rpc_user: Mutex<Option<RpcUser>>,
     rpc_channels: Mutex<HashMap<String, (String, ChannelSummary)>>,
     rpc_events: tokio::sync::broadcast::Sender<RpcEvent>,
+    streams: Arc<StreamManager>,
 }
 
 /// A single-account Discord session plus the state and gateway it owns.
@@ -215,11 +260,24 @@ impl Runtime {
         let voice = Arc::new(VoiceManager::new());
         let voice_state = Arc::new(Mutex::new(VoiceSelfState::default()));
         let runtime_sink = Arc::clone(&config.event_sink);
+        let streams = Arc::new(StreamManager::new());
+        let mut stream_events = streams.subscribe();
+        let stream_sink = Arc::clone(&config.event_sink);
+        tokio::spawn(async move {
+            loop {
+                match stream_events.recv().await {
+                    Ok(event) => stream_sink.emit(stream_runtime_event(event)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        });
         let events = Arc::new(RuntimeEventSink {
             sink: Arc::clone(&config.event_sink),
             voice_tx: voice_tx.clone(),
             state: Arc::clone(&state),
             rpc_events: rpc_events.clone(),
+            streams: Arc::clone(&streams),
         });
         tokio::spawn(voice_task(
             voice_rx,
@@ -261,6 +319,7 @@ impl Runtime {
                 rpc_user: Mutex::new(None),
                 rpc_channels: Mutex::new(HashMap::new()),
                 rpc_events,
+                streams,
             }),
         };
         runtime.start_rpc().await;
@@ -533,6 +592,7 @@ impl Runtime {
     }
 
     pub async fn join_voice(&self, guild_id: &str, channel_id: &str) -> Result<(), String> {
+        self.inner.streams.stop_all().await;
         let user_id = self
             .ensure_user_id()
             .await
@@ -582,11 +642,13 @@ impl Runtime {
     }
 
     pub async fn leave_voice(&self, guild_id: &str) -> Result<(), String> {
+        self.inner.streams.stop_all().await;
         let state = {
             let mut state = self.inner.voice_state.lock().unwrap();
             let flags = state.clone();
             state.guild_id = None;
             state.channel_id = None;
+            state.session_id = None;
             flags
         };
         if let Some(gateway) = self.inner.gateway.lock().await.as_ref() {
@@ -612,6 +674,83 @@ impl Runtime {
             json!({ "channel_id": null, "guild_id": guild_id }),
         );
         Ok(())
+    }
+
+    pub fn stream_sources(&self) -> Vec<ShareSource> {
+        self.inner.streams.sources()
+    }
+
+    pub async fn start_share(&self, options: ShareOptions) -> Result<(), String> {
+        let (guild_id, channel_id, session_id, user_id) = self.call_context()?;
+        let signal = self.stream_signal().await?;
+        self.inner
+            .streams
+            .start_share(
+                signal,
+                ShareContext {
+                    guild_id,
+                    channel_id,
+                    user_id,
+                    session_id,
+                },
+                options,
+            )
+            .await
+    }
+
+    pub async fn stop_share(&self) {
+        self.inner.streams.stop_share().await;
+    }
+
+    pub async fn watch_stream(&self, key: &str) -> Result<(), String> {
+        let (guild_id, channel_id, session_id, user_id) = self.call_context()?;
+        let signal = self.stream_signal().await?;
+        self.inner
+            .streams
+            .watch(
+                signal,
+                WatchContext {
+                    guild_id,
+                    channel_id,
+                    user_id,
+                    session_id,
+                },
+                key,
+            )
+            .await
+    }
+
+    pub async fn stop_watching(&self, key: &str) {
+        self.inner.streams.stop_watching(key).await;
+    }
+
+    pub async fn set_stream_paused(&self, key: &str, paused: bool) {
+        self.inner.streams.set_paused(key, paused).await;
+    }
+
+    fn call_context(&self) -> Result<(Option<String>, String, String, String), String> {
+        let state = self.inner.voice_state.lock().unwrap();
+        let channel_id = state
+            .channel_id
+            .clone()
+            .ok_or_else(|| "not in a voice channel".to_string())?;
+        let session_id = state
+            .session_id
+            .clone()
+            .ok_or_else(|| "the voice session is not ready".to_string())?;
+        let user_id = state
+            .user_id
+            .clone()
+            .or_else(|| self.inner.state.user_id.lock().unwrap().clone())
+            .ok_or_else(|| "not logged in".to_string())?;
+        Ok((state.guild_id.clone(), channel_id, session_id, user_id))
+    }
+
+    async fn stream_signal(&self) -> Result<Arc<dyn StreamSignal>, String> {
+        let gateway = self.inner.gateway.lock().await.as_ref().cloned();
+        gateway
+            .map(|gateway| Arc::new(GatewaySignal { gateway }) as Arc<dyn StreamSignal>)
+            .ok_or_else(|| "gateway is not connected".to_string())
     }
 
     pub async fn set_voice_mute(&self, muted: bool) -> Result<(), String> {
@@ -656,6 +795,7 @@ impl Runtime {
                 channel_id: None,
                 muted: state.muted,
                 deafened: state.deafened,
+                ..state
             }
         }
     }
@@ -756,6 +896,7 @@ struct RuntimeEventSink {
     voice_tx: tokio::sync::mpsc::UnboundedSender<VoiceSignal>,
     state: Arc<GatewayState>,
     rpc_events: tokio::sync::broadcast::Sender<RpcEvent>,
+    streams: Arc<StreamManager>,
 }
 
 impl RuntimeEventSink {
@@ -875,6 +1016,36 @@ impl fonn_gateway::EventSink for RuntimeEventSink {
                 let _ = self.voice_tx.send(VoiceSignal::Server(payload.clone()));
                 RuntimeEvent::VoiceServerUpdate(payload)
             }
+            GatewayEvent::StreamCreate(payload) => {
+                self.streams.on_signal(StreamUpdate::Created {
+                    stream_key: payload.stream_key.clone(),
+                    rtc_server_id: payload.rtc_server_id.clone(),
+                    viewer_ids: payload.viewer_ids.clone(),
+                });
+                RuntimeEvent::StreamCreate(payload)
+            }
+            GatewayEvent::StreamUpdate(payload) => {
+                self.streams.on_signal(StreamUpdate::Updated {
+                    stream_key: payload.stream_key.clone(),
+                    viewer_ids: payload.viewer_ids.clone(),
+                });
+                RuntimeEvent::StreamUpdate(payload)
+            }
+            GatewayEvent::StreamDelete(payload) => {
+                self.streams.on_signal(StreamUpdate::Deleted {
+                    stream_key: payload.stream_key.clone(),
+                    unavailable: payload.unavailable,
+                });
+                RuntimeEvent::StreamDelete(payload)
+            }
+            GatewayEvent::StreamServerUpdate(payload) => {
+                self.streams.on_signal(StreamUpdate::Server {
+                    stream_key: payload.stream_key.clone(),
+                    token: payload.token.clone(),
+                    endpoint: payload.endpoint.clone(),
+                });
+                RuntimeEvent::StreamServerUpdate(payload)
+            }
             GatewayEvent::MembersReady(payload) => RuntimeEvent::MembersReady(payload),
             GatewayEvent::GuildFoldersUpdated(payload) => {
                 RuntimeEvent::GuildFoldersUpdated(payload)
@@ -882,6 +1053,93 @@ impl fonn_gateway::EventSink for RuntimeEventSink {
             GatewayEvent::Notification(payload) => RuntimeEvent::Notification(payload),
         };
         self.sink.emit(event);
+    }
+}
+
+fn stream_runtime_event(event: FonnStreamEvent) -> RuntimeEvent {
+    match event {
+        FonnStreamEvent::ShareStarted {
+            stream_key,
+            source,
+            width,
+            height,
+            fps,
+        } => RuntimeEvent::StreamShareStarted {
+            stream_key,
+            source,
+            width,
+            height,
+            fps,
+        },
+        FonnStreamEvent::ShareStopped { stream_key } => {
+            RuntimeEvent::StreamShareStopped { stream_key }
+        }
+        FonnStreamEvent::Viewers {
+            stream_key,
+            viewers,
+        } => RuntimeEvent::StreamViewers {
+            stream_key,
+            viewers,
+        },
+        FonnStreamEvent::WatchStarted {
+            stream_key,
+            user_id,
+            codec,
+        } => RuntimeEvent::StreamWatchStarted {
+            stream_key,
+            user_id,
+            codec,
+        },
+        FonnStreamEvent::WatchStopped { stream_key } => {
+            RuntimeEvent::StreamWatchStopped { stream_key }
+        }
+        FonnStreamEvent::Frame {
+            stream_key,
+            user_id,
+            width,
+            height,
+            jpeg_base64,
+        } => RuntimeEvent::StreamFrame {
+            stream_key,
+            user_id,
+            width,
+            height,
+            jpeg_base64,
+        },
+        FonnStreamEvent::Error {
+            stream_key,
+            message,
+        } => RuntimeEvent::StreamError {
+            stream_key,
+            message,
+        },
+    }
+}
+
+struct GatewaySignal {
+    gateway: Arc<Gateway>,
+}
+
+#[async_trait]
+impl StreamSignal for GatewaySignal {
+    async fn create_stream(&self, guild_id: Option<&str>, channel_id: &str) -> Result<(), String> {
+        self.gateway.create_stream(guild_id, channel_id).await;
+        Ok(())
+    }
+
+    async fn delete_stream(&self, stream_key: &str) -> Result<(), String> {
+        self.gateway.delete_stream(stream_key).await;
+        Ok(())
+    }
+
+    async fn watch_stream(&self, stream_key: &str) -> Result<(), String> {
+        self.gateway.watch_stream(stream_key).await;
+        Ok(())
+    }
+
+    async fn pause_stream(&self, stream_key: &str, paused: bool) -> Result<(), String> {
+        self.gateway.pause_stream(stream_key, paused).await;
+        Ok(())
     }
 }
 
@@ -900,6 +1158,11 @@ async fn voice_task(
                 channel_id,
                 user_id,
             } => {
+                {
+                    let mut state = voice_state.lock().unwrap();
+                    state.user_id = Some(user_id.clone());
+                    state.session_id = None;
+                }
                 pending = Some(PendingVoice {
                     guild_id,
                     channel_id,
@@ -913,7 +1176,8 @@ async fn voice_task(
                 if let Some(pending) = pending.as_mut() {
                     if pending.guild_id == payload.guild_id && pending.user_id == payload.user_id {
                         if let Some(session_id) = payload.session_id {
-                            pending.session_id = Some(session_id);
+                            pending.session_id = Some(session_id.clone());
+                            voice_state.lock().unwrap().session_id = Some(session_id);
                         }
                         if let Some(channel_id) = payload.channel_id {
                             pending.channel_id = channel_id;

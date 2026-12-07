@@ -30,6 +30,21 @@ cargo build -p fonn-engine -p fonn-cli
 mobile app. For a headless engine, the session token is stored in the OS
 keyring when available, with a `0600` file fallback under the data directory.
 
+### Build requirements for screenshare
+
+Linux builds of `fonn-stream` need PipeWire and the X11/Wayland capture
+headers, plus libclang for bindgen. On Debian/Ubuntu:
+
+```bash
+sudo apt-get install libclang-dev libpipewire-0.3-dev libspa-0.2-dev \
+  libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+  libwayland-dev libdrm-dev libgbm-dev libegl1-mesa-dev
+```
+
+At runtime, Wayland capture uses the desktop's ScreenCast portal and its
+source picker. Windows and macOS use the platform capture APIs. X11 uses an
+image loop, so remote and WSLg sessions work when the X server supports it.
+
 ## Frontends
 
 Three small clients show the same protocol from different languages:
@@ -72,6 +87,7 @@ See `docs/protocol.md`.
 | `fonn-runtime` | sessions, auth orchestration, command surface |
 | `fonn-rpc` | Discord-compatible local RPC listener for Rich Presence |
 | `fonn-voice` | voice transport on songbird's driver: join/leave, mic capture and playback |
+| `fonn-stream` | Discord Go Live: capture, H.264, RTP/RTCP, DAVE, share and watch |
 | `fonn-client` | Rust client over the protocol |
 | `fonn-engine` | the bundled engine process |
 | `fonn` | Rust facade |
@@ -83,6 +99,6 @@ Extracted from Chord. The engine currently supports auth/session, gateway
 events, home/channels/messages, friends, DMs, presence, voice join/leave with
 microphone capture, received-audio playback, mute/deafen, a live mic level and
 hot-swappable audio devices, local Rich Presence, authorized RPC commands and
-event subscriptions, and the full admin surface through the `rest.request`
-escape hatch. Rust, Python and C clients are
-included. Video and screen share follow in later milestones.
+event subscriptions, Go Live screen sharing and watching, and the full admin
+surface through the `rest.request` escape hatch. Rust, Python and C clients
+are included. Camera video follows in a later milestone.

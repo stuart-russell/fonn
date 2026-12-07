@@ -76,11 +76,38 @@ pub struct VoiceStateUpdatePayload {
     pub session_id: Option<String>,
     pub self_mute: bool,
     pub self_deaf: bool,
+    pub self_stream: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceServerUpdatePayload {
     pub guild_id: String,
+    pub token: String,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamCreatePayload {
+    pub stream_key: String,
+    pub rtc_server_id: Option<String>,
+    pub viewer_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamUpdatePayload {
+    pub stream_key: String,
+    pub viewer_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamDeletePayload {
+    pub stream_key: String,
+    pub unavailable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamServerUpdatePayload {
+    pub stream_key: String,
     pub token: String,
     pub endpoint: String,
 }
@@ -101,6 +128,10 @@ pub enum GatewayEvent {
     PresenceUpdate(PresenceUpdatePayload),
     VoiceStateUpdate(VoiceStateUpdatePayload),
     VoiceServerUpdate(VoiceServerUpdatePayload),
+    StreamCreate(StreamCreatePayload),
+    StreamUpdate(StreamUpdatePayload),
+    StreamDelete(StreamDeletePayload),
+    StreamServerUpdate(StreamServerUpdatePayload),
     MembersReady(MembersReadyPayload),
     GuildFoldersUpdated(Vec<fonn_http::GuildFolder>),
     ActivityJoin(Value),
@@ -254,6 +285,53 @@ impl Gateway {
                 "self_deaf": self_deaf,
                 "self_video": false
             }
+        });
+        let _ = self
+            .inner
+            .outbound
+            .send(WsMessage::Text(request.to_string().into()));
+    }
+
+    /// Starts a Go Live stream in the voice channel this account is in.
+    pub async fn create_stream(&self, guild_id: Option<&str>, channel_id: &str) {
+        let request = serde_json::json!({
+            "op": 18,
+            "d": {
+                "type": if guild_id.is_some() { "guild" } else { "call" },
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "preferred_region": null,
+            }
+        });
+        let _ = self
+            .inner
+            .outbound
+            .send(WsMessage::Text(request.to_string().into()));
+    }
+
+    /// Ends this account's stream, or stops watching one.
+    pub async fn delete_stream(&self, stream_key: &str) {
+        let request = serde_json::json!({ "op": 19, "d": { "stream_key": stream_key } });
+        let _ = self
+            .inner
+            .outbound
+            .send(WsMessage::Text(request.to_string().into()));
+    }
+
+    /// Starts watching someone else's stream.
+    pub async fn watch_stream(&self, stream_key: &str) {
+        let request = serde_json::json!({ "op": 20, "d": { "stream_key": stream_key } });
+        let _ = self
+            .inner
+            .outbound
+            .send(WsMessage::Text(request.to_string().into()));
+    }
+
+    /// Pauses or resumes a stream's delivery.
+    pub async fn pause_stream(&self, stream_key: &str, paused: bool) {
+        let request = serde_json::json!({
+            "op": 22,
+            "d": { "stream_key": stream_key, "paused": paused }
         });
         let _ = self
             .inner
@@ -655,6 +733,34 @@ async fn run_connection(
                                     inner.sink.emit(GatewayEvent::VoiceServerUpdate(payload));
                                 }
                             }
+                            Some("STREAM_CREATE") => {
+                                if let Some(payload) =
+                                    parse_stream_create(data.get("d").unwrap_or(&Value::Null))
+                                {
+                                    inner.sink.emit(GatewayEvent::StreamCreate(payload));
+                                }
+                            }
+                            Some("STREAM_UPDATE") => {
+                                if let Some(payload) =
+                                    parse_stream_update(data.get("d").unwrap_or(&Value::Null))
+                                {
+                                    inner.sink.emit(GatewayEvent::StreamUpdate(payload));
+                                }
+                            }
+                            Some("STREAM_DELETE") => {
+                                if let Some(payload) =
+                                    parse_stream_delete(data.get("d").unwrap_or(&Value::Null))
+                                {
+                                    inner.sink.emit(GatewayEvent::StreamDelete(payload));
+                                }
+                            }
+                            Some("STREAM_SERVER_UPDATE") => {
+                                if let Some(payload) = parse_stream_server_update(
+                                    data.get("d").unwrap_or(&Value::Null),
+                                ) {
+                                    inner.sink.emit(GatewayEvent::StreamServerUpdate(payload));
+                                }
+                            }
                             Some("ACTIVITY_JOIN") => {
                                 inner.sink.emit(GatewayEvent::ActivityJoin(
                                     data.get("d").cloned().unwrap_or(Value::Null),
@@ -760,6 +866,7 @@ fn record_supplemental_voice_states(inner: &GatewayInner, data: &Value) {
     };
     let state = &inner.state;
     let mut map = state.voice_channels.write().unwrap();
+    let mut streams = state.voice_streams.write().unwrap();
     for guild in guilds {
         let Some(guild_id) = guild.get("id").and_then(|v| v.as_str()) else {
             continue;
@@ -775,8 +882,27 @@ fn record_supplemental_voice_states(inner: &GatewayInner, data: &Value) {
                 Some((user_id.to_string(), channel_id.to_string()))
             })
             .collect();
+        let live: HashMap<String, bool> = states
+            .iter()
+            .filter(|entry| {
+                entry
+                    .get("self_stream")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && entry.get("channel_id").and_then(Value::as_str).is_some()
+            })
+            .filter_map(|entry| {
+                let user_id = entry.get("user_id").and_then(Value::as_str)?;
+                Some((user_id.to_string(), true))
+            })
+            .collect();
         if !voice.is_empty() {
             map.insert(guild_id.to_string(), voice);
+        }
+        if live.is_empty() {
+            streams.remove(guild_id);
+        } else {
+            streams.insert(guild_id.to_string(), live);
         }
     }
 }
@@ -1119,12 +1245,64 @@ fn parse_voice_state_update(data: &Value) -> Option<VoiceStateUpdatePayload> {
             .get("self_deaf")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        self_stream: data
+            .get("self_stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
 fn parse_voice_server_update(data: &Value) -> Option<VoiceServerUpdatePayload> {
     Some(VoiceServerUpdatePayload {
         guild_id: data.get("guild_id")?.as_str()?.to_string(),
+        token: data.get("token")?.as_str()?.to_string(),
+        endpoint: data.get("endpoint")?.as_str()?.to_string(),
+    })
+}
+
+fn parse_string_array(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_stream_create(data: &Value) -> Option<StreamCreatePayload> {
+    Some(StreamCreatePayload {
+        stream_key: data.get("stream_key")?.as_str()?.to_string(),
+        rtc_server_id: data
+            .get("rtc_server_id")
+            .and_then(Value::as_str)
+            .map(String::from),
+        viewer_ids: parse_string_array(data.get("viewer_ids")),
+    })
+}
+
+fn parse_stream_update(data: &Value) -> Option<StreamUpdatePayload> {
+    Some(StreamUpdatePayload {
+        stream_key: data.get("stream_key")?.as_str()?.to_string(),
+        viewer_ids: parse_string_array(data.get("viewer_ids")),
+    })
+}
+
+fn parse_stream_delete(data: &Value) -> Option<StreamDeletePayload> {
+    Some(StreamDeletePayload {
+        stream_key: data.get("stream_key")?.as_str()?.to_string(),
+        unavailable: data
+            .get("unavailable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn parse_stream_server_update(data: &Value) -> Option<StreamServerUpdatePayload> {
+    Some(StreamServerUpdatePayload {
+        stream_key: data.get("stream_key")?.as_str()?.to_string(),
         token: data.get("token")?.as_str()?.to_string(),
         endpoint: data.get("endpoint")?.as_str()?.to_string(),
     })
@@ -1152,6 +1330,15 @@ fn handle_voice_state_update(inner: &GatewayInner, data: &Value) {
             None => {
                 guild.remove(&payload.user_id);
             }
+        }
+    }
+    {
+        let mut streams = state.voice_streams.write().unwrap();
+        let guild = streams.entry(payload.guild_id.clone()).or_default();
+        if payload.channel_id.is_some() && payload.self_stream {
+            guild.insert(payload.user_id.clone(), true);
+        } else {
+            guild.remove(&payload.user_id);
         }
     }
     emit_members_ready(inner, &payload.guild_id);
@@ -2162,6 +2349,53 @@ mod tests {
     #[test]
     fn parse_voice_state_update_none_without_user() {
         assert!(parse_voice_state_update(&serde_json::json!({ "guild_id": "42" })).is_none());
+    }
+
+    #[test]
+    fn parse_voice_state_update_reads_self_stream() {
+        let data = serde_json::json!({
+            "guild_id": "42",
+            "user_id": "7",
+            "channel_id": "9",
+            "self_stream": true
+        });
+        let payload = parse_voice_state_update(&data).unwrap();
+        assert!(payload.self_stream);
+    }
+
+    #[test]
+    fn parse_stream_events_read_keys_and_viewers() {
+        let create = parse_stream_create(&serde_json::json!({
+            "stream_key": "guild:1:2:3",
+            "rtc_server_id": "55",
+            "viewer_ids": ["4", "5"]
+        }))
+        .unwrap();
+        assert_eq!(create.stream_key, "guild:1:2:3");
+        assert_eq!(create.rtc_server_id.as_deref(), Some("55"));
+        assert_eq!(create.viewer_ids, vec!["4", "5"]);
+
+        let update = parse_stream_update(&serde_json::json!({
+            "stream_key": "guild:1:2:3",
+            "viewer_ids": ["6"]
+        }))
+        .unwrap();
+        assert_eq!(update.viewer_ids, vec!["6"]);
+
+        let deleted = parse_stream_delete(&serde_json::json!({
+            "stream_key": "guild:1:2:3",
+            "unavailable": true
+        }))
+        .unwrap();
+        assert!(deleted.unavailable);
+
+        let server = parse_stream_server_update(&serde_json::json!({
+            "stream_key": "guild:1:2:3",
+            "token": "t",
+            "endpoint": "e:443"
+        }))
+        .unwrap();
+        assert_eq!(server.endpoint, "e:443");
     }
 
     #[test]

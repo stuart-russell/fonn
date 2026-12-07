@@ -96,6 +96,70 @@ impl EventSink for EngineSink {
             RuntimeEvent::RpcActivity { activity } => {
                 ("rpc.activity", json!({ "activity": activity }))
             }
+            RuntimeEvent::StreamCreate(payload) => ("stream.create", to_json(payload)),
+            RuntimeEvent::StreamUpdate(payload) => ("stream.update", to_json(payload)),
+            RuntimeEvent::StreamDelete(payload) => ("stream.delete", to_json(payload)),
+            RuntimeEvent::StreamServerUpdate(payload) => ("stream.server_update", to_json(payload)),
+            RuntimeEvent::StreamShareStarted {
+                stream_key,
+                source,
+                width,
+                height,
+                fps,
+            } => (
+                "stream.share_started",
+                json!({
+                    "stream_key": stream_key,
+                    "source": source,
+                    "width": width,
+                    "height": height,
+                    "fps": fps,
+                }),
+            ),
+            RuntimeEvent::StreamShareStopped { stream_key } => {
+                ("stream.share_stopped", json!({ "stream_key": stream_key }))
+            }
+            RuntimeEvent::StreamViewers {
+                stream_key,
+                viewers,
+            } => (
+                "stream.viewers",
+                json!({ "stream_key": stream_key, "viewers": viewers }),
+            ),
+            RuntimeEvent::StreamWatchStarted {
+                stream_key,
+                user_id,
+                codec,
+            } => (
+                "stream.watch_started",
+                json!({ "stream_key": stream_key, "user_id": user_id, "codec": codec }),
+            ),
+            RuntimeEvent::StreamWatchStopped { stream_key } => {
+                ("stream.watch_stopped", json!({ "stream_key": stream_key }))
+            }
+            RuntimeEvent::StreamFrame {
+                stream_key,
+                user_id,
+                width,
+                height,
+                jpeg_base64,
+            } => (
+                "stream.frame",
+                json!({
+                    "stream_key": stream_key,
+                    "user_id": user_id,
+                    "width": width,
+                    "height": height,
+                    "jpeg_base64": jpeg_base64,
+                }),
+            ),
+            RuntimeEvent::StreamError {
+                stream_key,
+                message,
+            } => (
+                "stream.error",
+                json!({ "stream_key": stream_key, "message": message }),
+            ),
             RuntimeEvent::MembersReady(payload) => ("members.ready", to_json(payload)),
             RuntimeEvent::GuildFoldersUpdated(payload) => {
                 ("guild_folders.updated", to_json(payload))
@@ -497,6 +561,95 @@ async fn handle_request(
                 }
             }
             Ok(json!({ "ok": true }))
+        }
+        "stream.sources" => Ok(json!(runtime.stream_sources())),
+        "stream.start" => {
+            #[derive(Deserialize)]
+            struct StreamStartParams {
+                source_id: String,
+                #[serde(default)]
+                width: u32,
+                #[serde(default)]
+                height: u32,
+                #[serde(default = "default_stream_fps")]
+                fps: u32,
+                #[serde(default)]
+                bitrate: u32,
+            }
+            fn default_stream_fps() -> u32 {
+                30
+            }
+            match parse::<StreamStartParams>(params) {
+                Ok(start) => {
+                    let Some(source) = runtime
+                        .stream_sources()
+                        .into_iter()
+                        .find(|source| source.id == start.source_id)
+                    else {
+                        return Response::error(id, "bad_params", "unknown source");
+                    };
+                    let options = fonn_runtime::StreamShareOptions {
+                        source,
+                        width: start.width,
+                        height: start.height,
+                        fps: start.fps.clamp(1, 60),
+                        bitrate: start.bitrate,
+                    };
+                    runtime
+                        .start_share(options)
+                        .await
+                        .map(|_| json!({ "ok": true }))
+                        .map_err(|error| ("stream".to_string(), error))
+                }
+                Err(error) => Err(error),
+            }
+        }
+        "stream.stop" => {
+            runtime.stop_share().await;
+            Ok(json!({ "ok": true }))
+        }
+        "stream.watch" => {
+            #[derive(Deserialize)]
+            struct StreamWatchParams {
+                stream_key: String,
+            }
+            match parse::<StreamWatchParams>(params) {
+                Ok(watch) => runtime
+                    .watch_stream(&watch.stream_key)
+                    .await
+                    .map(|_| json!({ "ok": true }))
+                    .map_err(|error| ("stream".to_string(), error)),
+                Err(error) => Err(error),
+            }
+        }
+        "stream.unwatch" => {
+            #[derive(Deserialize)]
+            struct StreamUnwatchParams {
+                stream_key: String,
+            }
+            match parse::<StreamUnwatchParams>(params) {
+                Ok(unwatch) => {
+                    runtime.stop_watching(&unwatch.stream_key).await;
+                    Ok(json!({ "ok": true }))
+                }
+                Err(error) => Err(error),
+            }
+        }
+        "stream.pause" => {
+            #[derive(Deserialize)]
+            struct StreamPauseParams {
+                stream_key: String,
+                paused: bool,
+            }
+            match parse::<StreamPauseParams>(params) {
+                Ok(pause) => {
+                    runtime
+                        .set_stream_paused(&pause.stream_key, pause.paused)
+                        .await;
+                    Ok(json!({ "ok": true }))
+                }
+                Err(error) => Err(error),
+            }
         }
         "rpc.status" => Ok(json!(runtime.rpc_status())),
         "rpc.activity" => Ok(json!({ "activity": runtime.rpc_activity() })),

@@ -23,6 +23,8 @@ pub struct GatewayState {
     pub users: RwLock<HashMap<String, MemberSummary>>,
     pub roles: RwLock<HashMap<String, HashMap<String, Vec<String>>>>,
     pub voice_channels: RwLock<HashMap<String, HashMap<String, String>>>,
+    /// Guild -> user id -> whether that user is streaming (Go Live).
+    pub voice_streams: RwLock<HashMap<String, HashMap<String, bool>>>,
 }
 
 impl GatewayState {
