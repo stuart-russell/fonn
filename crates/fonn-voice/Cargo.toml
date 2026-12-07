@@ -9,3 +9,7 @@ songbird = { version = "0.6.1", default-features = false, features = ["driver", 
 tokio.workspace = true
 cpal = "0.16"
 async-trait = "0.1"
+# Songbird disables symphonia's default features, so the PCM decoder for
+# `RawAdapter` live input must be enabled here (features are unified crate-wide).
+symphonia = { version = "0.5", default-features = false, features = ["pcm"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

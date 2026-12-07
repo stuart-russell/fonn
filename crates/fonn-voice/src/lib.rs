@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use songbird::driver::{DecodeConfig, DecodeMode, Driver};
-use songbird::events::{CoreEvent, Event, EventContext, EventHandler};
+use songbird::events::{CoreEvent, Event, EventContext, EventHandler, TrackEvent};
 use songbird::id::{ChannelId, GuildId, UserId};
 use songbird::input::core::io::MediaSource;
 use songbird::input::{Input, RawAdapter};
@@ -63,6 +63,7 @@ impl Default for VoiceManager {
 
 impl VoiceManager {
     pub fn new() -> Self {
+        init_voice_logging();
         let config = Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::default()));
         let mut driver = Driver::new(config);
         let playback = Arc::new(Mutex::new(Playback::default()));
@@ -73,6 +74,7 @@ impl VoiceManager {
                 playback: Arc::clone(&playback),
             },
         );
+        driver.add_global_event(Event::Track(TrackEvent::Error), TrackErrorLogger);
         Self {
             driver: tokio::sync::Mutex::new(driver),
             playback,
@@ -156,6 +158,26 @@ impl VoiceManager {
     pub fn connected(&self) -> Option<(u64, u64)> {
         *self.connected.lock().unwrap()
     }
+}
+
+/// Installs a `tracing` subscriber when `RUST_LOG` is set.
+///
+/// Songbird reports transport, DAVE and track problems through `tracing`, and
+/// without a subscriber those messages are silently dropped. Initialisation is
+/// opt-in so embedding applications keep control of their own logging.
+fn init_voice_logging() {
+    if std::env::var_os("RUST_LOG").is_none() {
+        return;
+    }
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        use tracing_subscriber::EnvFilter;
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .try_init();
+    });
 }
 
 /// Decoded 48kHz stereo playback with linear resampling to the device rate.
@@ -267,6 +289,20 @@ impl EventHandler for VoiceTickHandler {
                 }
             }
             self.playback.lock().unwrap().push_tick(&mixed);
+        }
+        None
+    }
+}
+
+struct TrackErrorLogger;
+
+#[async_trait]
+impl EventHandler for TrackErrorLogger {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::Track(tracks) = ctx {
+            for (state, _) in tracks.iter() {
+                eprintln!("[voice] track failed: {:?}", state.playing);
+            }
         }
         None
     }
