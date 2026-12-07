@@ -37,6 +37,10 @@ If the engine was started with `--token`, the same token must be supplied in
 | `status.set` | `status` (`online`, `idle`, `dnd`, `offline`, `invisible`) | `{"ok":true}` |
 | `voice.join` | `guild_id`, `channel_id` | `{"ok":true}` |
 | `voice.leave` | `guild_id` | `{"ok":true}` |
+
+`voice.join` connects the voice transport, opens the default microphone and
+speaker, and starts sending/receiving audio. Audio never crosses the protocol:
+frontends only issue `voice.join`/`voice.leave` and observe the voice events.
 | `rest.request` | `method`, `path`, optional `body` | raw JSON result |
 | `subscribe` | `topics` | `{"subscribed":true}` (events are broadcast to every connection) |
 
