@@ -349,8 +349,10 @@ impl Runtime {
         });
         let gateway = self.inner.gateway.lock().await;
         let Some(gateway) = gateway.as_ref() else {
+            eprintln!("[voice] cannot join {guild_id}/{channel_id}: gateway is not connected");
             return Err("gateway is not connected".to_string());
         };
+        eprintln!("[voice] joining {guild_id}/{channel_id}");
         gateway
             .update_voice_state(guild_id, Some(channel_id), false, false)
             .await;
@@ -555,13 +557,20 @@ async fn try_voice_connect(
         endpoint,
         user_id: user,
     };
+    eprintln!("[voice] connecting to guild {guild_id} channel {channel_id}");
     let result = voice.join(info).await;
     match result {
-        Ok(()) => sink.emit(RuntimeEvent::VoiceConnected {
-            guild_id,
-            channel_id,
-        }),
-        Err(message) => sink.emit(RuntimeEvent::VoiceError { guild_id, message }),
+        Ok(()) => {
+            eprintln!("[voice] connected to guild {guild_id} channel {channel_id}");
+            sink.emit(RuntimeEvent::VoiceConnected {
+                guild_id,
+                channel_id,
+            });
+        }
+        Err(message) => {
+            eprintln!("[voice] connection failed for guild {guild_id}: {message}");
+            sink.emit(RuntimeEvent::VoiceError { guild_id, message });
+        }
     }
     *pending = None;
 }

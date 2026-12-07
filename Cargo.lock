@@ -1269,7 +1269,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "fonn"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "fonn-client",
  "fonn-protocol",
@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-auth"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "fonn-http",
@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-cli"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "fonn-client",
@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-client"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "fonn-protocol",
  "serde_json",
@@ -1316,11 +1316,11 @@ dependencies = [
 
 [[package]]
 name = "fonn-core"
-version = "0.4.0"
+version = "0.5.1"
 
 [[package]]
 name = "fonn-engine"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "fonn-http",
@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-example-rust"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "fonn-client",
  "serde_json",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-gateway"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "fonn-http",
@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-http"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "fonn-model",
@@ -1370,14 +1370,14 @@ dependencies = [
 
 [[package]]
 name = "fonn-model"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "fonn-protocol"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-runtime"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "fonn-auth",
  "fonn-gateway",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-state"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "fonn-model",
  "serde",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-store"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "fonn-http",
  "fonn-model",
@@ -1420,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-voice"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "songbird",
  "tokio",
