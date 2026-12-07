@@ -35,6 +35,10 @@ pub async fn run(
         user_id: streamer.to_string(),
         codec: "H264".to_string(),
     });
+    eprintln!(
+        "[stream] watching {key} as {streamer}; DAVE {}",
+        voice.dave.lock().unwrap().status()
+    );
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
     let reader = tokio::spawn(udp_reader(voice.udp.clone(), voice.transport.clone(), tx));
@@ -42,9 +46,13 @@ pub async fn run(
     let mut reorder = Reorder::default();
     let mut assembler = Assembler::new();
     let mut decoder = Decoder::new()?;
-    let mut preview = Preview::new(960, 540);
+    let mut preview = Preview::new(480, 270);
     let mut last_preview: Option<Instant> = None;
     let mut last_keyframe: Option<Instant> = None;
+    let mut rtp_count = 0u64;
+    let mut frame_count = 0u64;
+    let mut previews = 0u32;
+    let mut stats_at = Instant::now();
     let mut report = tokio::time::interval(Duration::from_secs(1));
     request_keyframe(&voice, &mut last_keyframe).await;
 
@@ -63,6 +71,18 @@ pub async fn run(
             incoming = rx.recv() => {
                 match incoming {
                     Some(Incoming::Rtp(packet)) => {
+                        rtp_count += 1;
+                        if rtp_count == 1 {
+                            eprintln!(
+                                "[stream] first RTP seq {} ts {} len {} ssrc {}",
+                                packet.sequence,
+                                packet.timestamp,
+                                packet.payload.len(),
+                                packet.ssrc
+                            );
+                        } else if rtp_count.is_multiple_of(250) {
+                            eprintln!("[stream] received {rtp_count} RTP packets");
+                        }
                         let now = Instant::now();
                         reorder.insert(packet, now);
                         let (ready, skipped) = reorder.ready(now);
@@ -76,16 +96,43 @@ pub async fn run(
                                 request_keyframe(&voice, &mut last_keyframe).await;
                             }
                             let Some(frame) = pushed.frame else { continue };
+                            frame_count += 1;
+                            if frame_count <= 5 || frame_count.is_multiple_of(100) {
+                                eprintln!(
+                                    "[stream] assembled frame {frame_count}: {} bytes, keyframe {}, ts {}",
+                                    frame.data.len(),
+                                    frame.keyframe,
+                                    frame.timestamp
+                                );
+                            }
+                            let size = frame.data.len();
                             let decrypted = {
                                 let mut dave = voice.dave.lock().unwrap();
                                 dave.decrypt(streamer, frame.data)
                             };
                             let Some(decrypted) = decrypted else {
+                                let reason = voice
+                                    .dave
+                                    .lock()
+                                    .unwrap()
+                                    .unreadable
+                                    .clone()
+                                    .unwrap_or_else(|| "no decryptor".to_string());
+                                eprintln!("[stream] decrypt failed for {size} bytes: {reason}");
                                 assembler.wait_for_keyframe();
                                 request_keyframe(&voice, &mut last_keyframe).await;
                                 continue;
                             };
-                            let Some(decoded) = decoder.decode(&decrypted)? else { continue };
+                            let Some(decoded) = decoder.decode(&decrypted)? else {
+                                eprintln!("[stream] frame did not produce a picture");
+                                continue;
+                            };
+                            if frame_count == 1 {
+                                eprintln!(
+                                    "[stream] first picture {}x{}",
+                                    decoded.width, decoded.height
+                                );
+                            }
                             if *pause.borrow() {
                                 continue;
                             }
@@ -94,20 +141,47 @@ pub async fn run(
                                 continue;
                             }
                             last_preview = Some(now);
-                            let (width, height, jpeg) = preview.frame(
+                            let previewed = preview.frame(
                                 decoded.width,
                                 decoded.height,
                                 &decoded.rgba,
-                                80,
-                            )?;
+                                70,
+                            );
+                            let (width, height, jpeg) = match previewed {
+                                Ok(preview) => preview,
+                                Err(error) => {
+                                    eprintln!("[stream] preview failed: {error}");
+                                    continue;
+                                }
+                            };
+                            eprintln!(
+                                "[stream] preview {width}x{height}, {} JPEG bytes",
+                                jpeg.len()
+                            );
                             let jpeg_base64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                            let _ = events.send(StreamEvent::Frame {
-                                stream_key: key.clone(),
-                                user_id: streamer.to_string(),
-                                width,
-                                height,
-                                jpeg_base64,
-                            });
+                            if events
+                                .send(StreamEvent::Frame {
+                                    stream_key: key.clone(),
+                                    user_id: streamer.to_string(),
+                                    width,
+                                    height,
+                                    jpeg_base64,
+                                })
+                                .is_err()
+                            {
+                                eprintln!("[stream] no frame receivers");
+                            }
+                            previews += 1;
+                            if stats_at.elapsed() >= Duration::from_secs(5) {
+                                eprintln!(
+                                    "[stream] {:.1} previews/s, {} RTP, {} frames",
+                                    f64::from(previews) / stats_at.elapsed().as_secs_f64(),
+                                    rtp_count,
+                                    frame_count
+                                );
+                                previews = 0;
+                                stats_at = Instant::now();
+                            }
                         }
                         let asking = reorder.to_ask(now);
                         if !asking.is_empty() {
@@ -126,6 +200,7 @@ pub async fn run(
             message = messages.recv() => {
                 match message {
                     Some((12, data)) => {
+                        eprintln!("[stream] video attributes: {}", data.to_string().chars().take(240).collect::<String>());
                         if let Some(ssrc) = data.get("video_ssrc").and_then(|v| v.as_u64()) {
                             voice.video_ssrc = ssrc as u32;
                         }
@@ -134,6 +209,7 @@ pub async fn run(
                         }
                     }
                     Some((14, data)) => {
+                        eprintln!("[stream] session update: {}", data.to_string().chars().take(240).collect::<String>());
                         if let Some(codec) = data.get("video_codec").and_then(|v| v.as_str()) {
                             if codec != "H264" {
                                 break Err(format!("the stream switched to {codec}, not H264"));
@@ -214,6 +290,12 @@ async fn udp_reader(
         let incoming = if is_rtcp {
             Incoming::Rtcp(packet)
         } else if let Some(parsed) = rtp::parse(&packet) {
+            // A stream connection carries the stream's Opus audio on its own
+            // SSRC. The assembler only understands H.264; passing audio into
+            // it damages every video frame.
+            if parsed.payload_type != rtp::H264 {
+                continue;
+            }
             Incoming::Rtp(OwnedRtp::from(parsed))
         } else {
             continue;

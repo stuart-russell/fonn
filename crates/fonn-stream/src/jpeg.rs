@@ -47,10 +47,14 @@ impl Preview {
 }
 
 pub fn encode(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for pixel in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
     let mut out = Vec::new();
     let encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
     encoder
-        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
         .map_err(|error| format!("could not encode the preview: {error}"))?;
     Ok(out)
 }
