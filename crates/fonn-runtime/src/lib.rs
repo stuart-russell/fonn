@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use keyring::Entry;
+use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
 use fonn_auth::{
@@ -13,11 +15,12 @@ use fonn_auth::{
 use fonn_gateway::{Gateway, GatewayEvent, GatewayState};
 use fonn_http::{
     clear_fingerprint, create_dm_channel, ensure_fingerprint, fetch_dm_channels, fetch_friends,
-    fetch_messages, fetch_user, send_message,
+    fetch_messages, fetch_rpc_application, fetch_user, send_message,
 };
 use fonn_model::{
     ChannelSummary, DmSummary, FriendSummary, HomeData, Message, Presence, ServerSummary,
 };
+use fonn_rpc::{RpcApplication, RpcError, RpcHandle, RpcHost, RpcServer, RpcUser};
 use fonn_store::Cache;
 pub use fonn_voice::VoiceDevices;
 use fonn_voice::{VoiceConnectionInfo, VoiceManager};
@@ -57,6 +60,14 @@ pub enum RuntimeEvent {
         level: f32,
         muted: bool,
         deafened: bool,
+    },
+    RpcStatus {
+        enabled: bool,
+        path: Option<String>,
+        error: Option<String>,
+    },
+    RpcActivity {
+        activity: Option<Value>,
     },
     MembersReady(fonn_gateway::MembersReadyPayload),
     GuildFoldersUpdated(Vec<fonn_http::GuildFolder>),
@@ -112,6 +123,47 @@ struct VoiceSelfState {
     deafened: bool,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct RpcStatus {
+    pub enabled: bool,
+    pub path: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct RpcActivities {
+    next_sequence: u64,
+    entries: HashMap<u64, (u64, Value)>,
+}
+
+impl RpcActivities {
+    fn set(&mut self, connection: u64, activity: Option<Value>) -> Option<Value> {
+        match activity {
+            Some(activity) => {
+                self.next_sequence += 1;
+                self.entries
+                    .insert(connection, (self.next_sequence, activity));
+            }
+            None => {
+                self.entries.remove(&connection);
+            }
+        }
+        self.active()
+    }
+
+    fn remove(&mut self, connection: u64) -> Option<Value> {
+        self.entries.remove(&connection);
+        self.active()
+    }
+
+    fn active(&self) -> Option<Value> {
+        self.entries
+            .values()
+            .max_by_key(|(sequence, _)| *sequence)
+            .map(|(_, activity)| activity.clone())
+    }
+}
+
 struct Session {
     token: String,
     user_id: Option<String>,
@@ -132,6 +184,11 @@ struct RuntimeInner {
     runtime_sink: Arc<dyn EventSink>,
     sink: Arc<dyn fonn_gateway::EventSink>,
     store_sink: Arc<dyn fonn_store::EventSink>,
+    rpc: AsyncMutex<Option<RpcHandle>>,
+    rpc_status: Mutex<RpcStatus>,
+    rpc_activities: Mutex<RpcActivities>,
+    rpc_apps: Mutex<HashMap<String, RpcApplication>>,
+    rpc_user: Mutex<Option<RpcUser>>,
 }
 
 /// A single-account Discord session plus the state and gateway it owns.
@@ -164,7 +221,7 @@ impl Runtime {
             Arc::clone(&config.event_sink),
         ));
         let token_path = config.data_dir.join("session.token");
-        Ok(Runtime {
+        let runtime = Runtime {
             inner: Arc::new(RuntimeInner {
                 config,
                 token_path,
@@ -180,8 +237,15 @@ impl Runtime {
                 runtime_sink,
                 sink: events.clone(),
                 store_sink: events,
+                rpc: AsyncMutex::new(None),
+                rpc_status: Mutex::new(RpcStatus::default()),
+                rpc_activities: Mutex::new(RpcActivities::default()),
+                rpc_apps: Mutex::new(HashMap::new()),
+                rpc_user: Mutex::new(None),
             }),
-        })
+        };
+        runtime.start_rpc().await;
+        Ok(runtime)
     }
 
     pub fn state(&self) -> Arc<GatewayState> {
@@ -272,6 +336,9 @@ impl Runtime {
         delete_token(&self.inner.config.session_service, &self.inner.token_path);
         clear_fingerprint();
         self.inner.cache.clear().await;
+        *self.inner.rpc_user.lock().unwrap() = None;
+        *self.inner.rpc_activities.lock().unwrap() = RpcActivities::default();
+        self.publish_rpc_activity(None).await;
         if let Some(gateway) = self.inner.gateway.lock().await.take() {
             gateway.stop().await;
         }
@@ -369,6 +436,80 @@ impl Runtime {
         if let Some(gateway) = self.inner.gateway.lock().await.as_ref() {
             gateway.set_status(presence).await;
         }
+    }
+
+    pub async fn set_rpc_enabled(&self, enabled: bool) -> bool {
+        if enabled {
+            self.start_rpc().await
+        } else {
+            self.stop_rpc().await;
+            true
+        }
+    }
+
+    pub async fn start_rpc(&self) -> bool {
+        let mut slot = self.inner.rpc.lock().await;
+        if slot.is_some() {
+            return true;
+        }
+        let host = Arc::new(RuntimeRpcHost {
+            inner: Arc::clone(&self.inner),
+        });
+        match RpcServer::bind(host).await {
+            Ok(server) => {
+                let path = server.path().to_string();
+                eprintln!("[rpc] listening on {path}");
+                let handle = server.spawn();
+                *slot = Some(handle);
+                drop(slot);
+                self.publish_rpc_status(RpcStatus {
+                    enabled: true,
+                    path: Some(path),
+                    error: None,
+                });
+                true
+            }
+            Err(error) => {
+                eprintln!("[rpc] unavailable: {error}");
+                drop(slot);
+                self.publish_rpc_status(RpcStatus {
+                    enabled: false,
+                    path: None,
+                    error: Some(error.to_string()),
+                });
+                false
+            }
+        }
+    }
+
+    pub async fn stop_rpc(&self) {
+        if let Some(handle) = self.inner.rpc.lock().await.take() {
+            handle.stop();
+        }
+        *self.inner.rpc_activities.lock().unwrap() = RpcActivities::default();
+        self.publish_rpc_activity(None).await;
+        self.publish_rpc_status(RpcStatus::default());
+    }
+
+    pub fn rpc_status(&self) -> RpcStatus {
+        self.inner.rpc_status.lock().unwrap().clone()
+    }
+
+    pub fn rpc_activity(&self) -> Option<Value> {
+        self.inner.rpc_activities.lock().unwrap().active()
+    }
+
+    fn publish_rpc_status(&self, status: RpcStatus) {
+        *self.inner.rpc_status.lock().unwrap() = status.clone();
+        self.inner.runtime_sink.emit(RuntimeEvent::RpcStatus {
+            enabled: status.enabled,
+            path: status.path,
+            error: status.error,
+        });
+    }
+
+    async fn publish_rpc_activity(&self, activity: Option<Value>) {
+        publish_rpc_activity(&self.inner, activity).await;
     }
 
     pub async fn join_voice(&self, guild_id: &str, channel_id: &str) -> Result<(), String> {
@@ -813,6 +954,126 @@ fn delete_token(service: &str, path: &Path) {
     }
 }
 
+async fn publish_rpc_activity(inner: &Arc<RuntimeInner>, activity: Option<Value>) {
+    if let Some(gateway) = inner.gateway.lock().await.as_ref() {
+        gateway.set_activity(activity.clone()).await;
+    }
+    inner
+        .runtime_sink
+        .emit(RuntimeEvent::RpcActivity { activity });
+}
+
+struct RuntimeRpcHost {
+    inner: Arc<RuntimeInner>,
+}
+
+#[async_trait]
+impl RpcHost for RuntimeRpcHost {
+    async fn ready_user(&self) -> Option<RpcUser> {
+        if let Some(user) = self.inner.rpc_user.lock().unwrap().clone() {
+            return Some(user);
+        }
+        let token = {
+            self.inner
+                .session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|session| session.token.clone())
+        }?;
+        ensure_fingerprint(&token).await;
+        let user = fetch_user(&token).await.ok()?;
+        let rpc_user = RpcUser {
+            id: user.id,
+            username: user.name.clone(),
+            discriminator: "0".to_string(),
+            global_name: Some(user.name),
+            avatar: None,
+            bot: false,
+        };
+        *self.inner.rpc_user.lock().unwrap() = Some(rpc_user.clone());
+        Some(rpc_user)
+    }
+
+    async fn resolve_application(&self, client_id: &str) -> RpcApplication {
+        if let Some(application) = self.inner.rpc_apps.lock().unwrap().get(client_id).cloned() {
+            return application;
+        }
+        let application = match fetch_rpc_application(client_id).await {
+            Ok(Some(value)) => RpcApplication {
+                id: value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(client_id)
+                    .to_string(),
+                name: value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("Unknown application")
+                    .to_string(),
+                icon: value
+                    .get("icon")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            },
+            _ => RpcApplication {
+                id: client_id.to_string(),
+                name: format!("Application {client_id}"),
+                icon: None,
+            },
+        };
+        self.inner
+            .rpc_apps
+            .lock()
+            .unwrap()
+            .insert(client_id.to_string(), application.clone());
+        application
+    }
+
+    async fn set_activity(
+        &self,
+        connection: u64,
+        _pid: u32,
+        application: RpcApplication,
+        activity: Option<Value>,
+    ) -> Result<Option<Value>, RpcError> {
+        if self.inner.session.lock().unwrap().is_none() {
+            return Err(RpcError::new(4009, "invalid token"));
+        }
+        let resolved = match activity {
+            None => None,
+            Some(mut activity) => {
+                let Some(object) = activity.as_object_mut() else {
+                    return Err(RpcError::new(4000, "activity must be an object"));
+                };
+                let activity_type = object.get("type").and_then(Value::as_u64).unwrap_or(0);
+                if !matches!(activity_type, 0 | 2 | 3 | 5) {
+                    return Err(RpcError::new(4000, "unsupported activity type"));
+                }
+                object.insert("type".to_string(), Value::from(activity_type));
+                object.insert("name".to_string(), Value::String(application.name));
+                object.insert("application_id".to_string(), Value::String(application.id));
+                Some(activity)
+            }
+        };
+        let active = {
+            let mut activities = self.inner.rpc_activities.lock().unwrap();
+            activities.set(connection, resolved.clone())
+        };
+        publish_rpc_activity(&self.inner, active).await;
+        Ok(resolved)
+    }
+
+    async fn connection_closed(&self, connection: u64) {
+        let active = {
+            let mut activities = self.inner.rpc_activities.lock().unwrap();
+            activities.remove(connection)
+        };
+        publish_rpc_activity(&self.inner, active).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,6 +1100,18 @@ mod tests {
                 None
             }
         })
+    }
+
+    #[test]
+    fn rpc_activities_are_last_writer_and_fall_back_on_disconnect() {
+        let mut activities = RpcActivities::default();
+        let first = serde_json::json!({ "name": "First" });
+        let second = serde_json::json!({ "name": "Second" });
+
+        assert_eq!(activities.set(1, Some(first.clone())), Some(first.clone()));
+        assert_eq!(activities.set(2, Some(second.clone())), Some(second));
+        assert_eq!(activities.set(2, None), Some(first.clone()));
+        assert_eq!(activities.remove(1), None);
     }
 
     #[tokio::test]

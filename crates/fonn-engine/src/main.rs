@@ -85,6 +85,17 @@ impl EventSink for EngineSink {
                 "voice.mic_level",
                 json!({ "level": level, "muted": muted, "deafened": deafened }),
             ),
+            RuntimeEvent::RpcStatus {
+                enabled,
+                path,
+                error,
+            } => (
+                "rpc.status",
+                json!({ "enabled": enabled, "path": path, "error": error }),
+            ),
+            RuntimeEvent::RpcActivity { activity } => {
+                ("rpc.activity", json!({ "activity": activity }))
+            }
             RuntimeEvent::MembersReady(payload) => ("members.ready", to_json(payload)),
             RuntimeEvent::GuildFoldersUpdated(payload) => {
                 ("guild_folders.updated", to_json(payload))
@@ -486,6 +497,21 @@ async fn handle_request(
                 }
             }
             Ok(json!({ "ok": true }))
+        }
+        "rpc.status" => Ok(json!(runtime.rpc_status())),
+        "rpc.activity" => Ok(json!({ "activity": runtime.rpc_activity() })),
+        "rpc.set_enabled" => {
+            #[derive(Deserialize)]
+            struct RpcEnabledParams {
+                enabled: bool,
+            }
+            match parse::<RpcEnabledParams>(params) {
+                Ok(rpc) => {
+                    let active = runtime.set_rpc_enabled(rpc.enabled).await;
+                    Ok(json!({ "ok": active, "status": runtime.rpc_status() }))
+                }
+                Err(error) => Err(error),
+            }
         }
         "rest.request" => {
             #[derive(Deserialize)]

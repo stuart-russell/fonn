@@ -161,6 +161,8 @@ struct GatewayInner {
     state: Arc<GatewayState>,
     open_channel: AsyncMutex<Option<String>>,
     open_guild: AsyncMutex<Option<String>>,
+    status: AsyncMutex<Presence>,
+    activity: AsyncMutex<Option<Value>>,
     outbound: tokio::sync::mpsc::UnboundedSender<WsMessage>,
     outbound_rx: AsyncMutex<Option<tokio::sync::mpsc::UnboundedReceiver<WsMessage>>>,
     task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
@@ -187,6 +189,8 @@ impl Gateway {
                 state,
                 open_channel: AsyncMutex::new(None),
                 open_guild: AsyncMutex::new(None),
+                status: AsyncMutex::new(Presence::Online),
+                activity: AsyncMutex::new(None),
                 outbound,
                 outbound_rx: AsyncMutex::new(Some(outbound_rx)),
                 task: AsyncMutex::new(None),
@@ -216,26 +220,17 @@ impl Gateway {
     }
 
     pub async fn set_status(&self, presence: Presence) {
-        let status = match presence {
-            Presence::Online => "online",
-            Presence::Idle => "idle",
-            Presence::Dnd => "dnd",
-            Presence::Offline => "offline",
-            Presence::Invisible => "invisible",
-        };
-        let request = serde_json::json!({
-            "op": 3,
-            "d": {
-                "status": status,
-                "since": 0,
-                "activities": [],
-                "afk": false
-            }
-        });
-        let _ = self
-            .inner
-            .outbound
-            .send(WsMessage::Text(request.to_string().into()));
+        *self.inner.status.lock().await = presence;
+        self.send_presence().await;
+    }
+
+    pub async fn set_activity(&self, activity: Option<Value>) {
+        *self.inner.activity.lock().await = activity;
+        self.send_presence().await;
+    }
+
+    async fn send_presence(&self) {
+        send_presence(&self.inner).await;
     }
 
     pub async fn update_voice_state(
@@ -408,6 +403,31 @@ async fn subscribe_all_known_guilds(inner: Arc<GatewayInner>) {
     }
 }
 
+async fn send_presence(inner: &GatewayInner) {
+    let presence = *inner.status.lock().await;
+    let activity = inner.activity.lock().await.clone();
+    let status = match presence {
+        Presence::Online => "online",
+        Presence::Idle => "idle",
+        Presence::Dnd => "dnd",
+        Presence::Offline => "offline",
+        Presence::Invisible => "invisible",
+    };
+    let activities: Vec<Value> = activity.into_iter().collect();
+    let request = serde_json::json!({
+        "op": 3,
+        "d": {
+            "status": status,
+            "since": 0,
+            "activities": activities,
+            "afk": false
+        }
+    });
+    let _ = inner
+        .outbound
+        .send(WsMessage::Text(request.to_string().into()));
+}
+
 async fn run_gateway(inner: Arc<GatewayInner>, token: String) {
     let mut outbound_rx = inner.outbound_rx.lock().await.take();
     let mut backoff = RECONNECT_DELAY;
@@ -555,6 +575,7 @@ async fn run_connection(
                                     inner.sink.emit(GatewayEvent::PresenceInit(presences));
                                 }
                                 resubscribe_open_channel(&inner, &sink).await;
+                                send_presence(&inner).await;
                                 inner.subscribed_guilds.lock().await.clear();
                                 let subscribe_inner = Arc::clone(&inner);
                                 tokio::spawn(async move {
@@ -1514,6 +1535,33 @@ async fn handle_presence_update(inner: &GatewayInner, data: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn activity_is_sent_with_status_and_preserved_on_status_change() {
+        let gateway = Gateway::new(Arc::new(NullEventSink), Arc::new(GatewayState::new()));
+        let mut outbound = gateway.inner.outbound_rx.lock().await.take().unwrap();
+
+        gateway
+            .set_activity(Some(serde_json::json!({ "name": "Test App" })))
+            .await;
+        let message = outbound.recv().await.unwrap();
+        let WsMessage::Text(text) = message else {
+            panic!("expected a text frame");
+        };
+        let payload: Value = serde_json::from_str(text.as_ref()).unwrap();
+        assert_eq!(payload["op"], 3);
+        assert_eq!(payload["d"]["status"], "online");
+        assert_eq!(payload["d"]["activities"][0]["name"], "Test App");
+
+        gateway.set_status(Presence::Idle).await;
+        let message = outbound.recv().await.unwrap();
+        let WsMessage::Text(text) = message else {
+            panic!("expected a text frame");
+        };
+        let payload: Value = serde_json::from_str(text.as_ref()).unwrap();
+        assert_eq!(payload["d"]["status"], "idle");
+        assert_eq!(payload["d"]["activities"][0]["name"], "Test App");
+    }
 
     #[test]
     fn parse_presence_update_maps_known_statuses() {

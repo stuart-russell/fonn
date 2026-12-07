@@ -324,6 +324,27 @@ pub async fn fetch_user(token: &str) -> Result<CurrentUser, LoginError> {
     fetch_current_user(&client, token).await
 }
 
+/// Resolve a Discord application for RPC presence. This endpoint is public and
+/// only exposes the application's public RPC metadata.
+pub async fn fetch_rpc_application(
+    client_id: &str,
+) -> Result<Option<serde_json::Value>, LoginError> {
+    let client = http_client()?;
+    let resp = client
+        .get(format!("{DISCORD_API}/applications/{client_id}/rpc"))
+        .send()
+        .await
+        .map_err(|_| LoginError::Network)?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(http_error(resp.status().as_u16()));
+    }
+    let body = resp.json().await.map_err(|_| LoginError::Network)?;
+    Ok(Some(body))
+}
+
 fn parse_account_details(value: &serde_json::Value) -> AccountDetails {
     let id = value
         .get("id")

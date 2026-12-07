@@ -1,0 +1,759 @@
+//! Local Discord-compatible RPC transport for Fonn.
+//!
+//! This crate implements the IPC wire format, handshake, and the Rich Presence
+//! command slice (`SET_ACTIVITY`, `GET_USER`). The host side (session state,
+//! gateway presence, application lookup) is supplied by the embedding runtime.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const OP_HANDSHAKE: u32 = 0;
+pub const OP_FRAME: u32 = 1;
+pub const OP_CLOSE: u32 = 2;
+pub const OP_PING: u32 = 3;
+pub const OP_PONG: u32 = 4;
+
+/// Maximum accepted JSON payload size.
+pub const MAX_FRAME: usize = 1024 * 1024;
+
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcUser {
+    pub id: String,
+    pub username: String,
+    pub discriminator: String,
+    pub global_name: Option<String>,
+    pub avatar: Option<String>,
+    pub bot: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcApplication {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RpcError {
+    pub code: u32,
+    pub message: String,
+}
+
+impl RpcError {
+    pub fn new(code: u32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+/// Host callbacks for the RPC server.
+#[async_trait]
+pub trait RpcHost: Send + Sync {
+    /// The currently logged-in user, or `None` when no session is active.
+    async fn ready_user(&self) -> Option<RpcUser>;
+
+    /// Resolve a client ID to an application name/icon. Implementations must
+    /// return a safe fallback rather than failing.
+    async fn resolve_application(&self, client_id: &str) -> RpcApplication;
+
+    /// Apply (or clear, when `activity` is `None`) the activity for a
+    /// connection. Returns the resolved activity.
+    async fn set_activity(
+        &self,
+        connection: u64,
+        pid: u32,
+        application: RpcApplication,
+        activity: Option<Value>,
+    ) -> Result<Option<Value>, RpcError>;
+
+    /// Called once when a connection ends, after any activity is cleared.
+    async fn connection_closed(&self, connection: u64);
+}
+
+pub struct RpcServer {
+    host: Arc<dyn RpcHost>,
+    listener: Listener,
+    path: String,
+}
+
+pub struct RpcHandle {
+    path: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RpcHandle {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Abort the listener and close active connections.
+    pub fn stop(self) {}
+}
+
+impl Drop for RpcHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+enum Listener {
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+    #[cfg(windows)]
+    Windows {
+        server: tokio::net::windows::named_pipe::NamedPipeServer,
+        path: String,
+    },
+}
+
+impl RpcServer {
+    /// Bind the first free `discord-ipc-*` name.
+    pub async fn bind(host: Arc<dyn RpcHost>) -> Result<RpcServer, RpcError> {
+        #[cfg(unix)]
+        {
+            bind_unix(host).await
+        }
+        #[cfg(windows)]
+        {
+            bind_windows(host)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = host;
+            Err(RpcError::new(1001, "RPC is not supported on this platform"))
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn spawn(self) -> RpcHandle {
+        let path = self.path.clone();
+        let host = self.host;
+        #[cfg(unix)]
+        let task = {
+            let Listener::Unix(listener) = self.listener;
+            tokio::spawn(run_unix(host, listener))
+        };
+        #[cfg(windows)]
+        let task = {
+            let Listener::Windows { server, path } = self.listener;
+            tokio::spawn(run_windows(host, server, path))
+        };
+        RpcHandle { path, task }
+    }
+}
+
+#[cfg(unix)]
+async fn bind_unix(host: Arc<dyn RpcHost>) -> Result<RpcServer, RpcError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for directory in rpc_directories() {
+        for index in 0..10 {
+            let path = directory.join(format!("discord-ipc-{index}"));
+            match tokio::net::UnixListener::bind(&path) {
+                Ok(listener) => {
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                    return Ok(RpcServer {
+                        host,
+                        listener: Listener::Unix(listener),
+                        path: path.to_string_lossy().into_owned(),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    // A stale socket from a crashed client can block the name.
+                    // Remove it only when nothing is listening on it.
+                    if tokio::net::UnixStream::connect(&path).await.is_err() {
+                        let _ = std::fs::remove_file(&path);
+                        if let Ok(listener) = tokio::net::UnixListener::bind(&path) {
+                            let _ = std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o600),
+                            );
+                            return Ok(RpcServer {
+                                host,
+                                listener: Listener::Unix(listener),
+                                path: path.to_string_lossy().into_owned(),
+                            });
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    Err(RpcError::new(
+        1001,
+        "all discord IPC sockets are already in use",
+    ))
+}
+
+#[cfg(unix)]
+fn rpc_directories() -> Vec<std::path::PathBuf> {
+    let mut directories = Vec::new();
+    for variable in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+        if let Some(value) = std::env::var_os(variable) {
+            let path = std::path::PathBuf::from(value);
+            if path.is_dir() {
+                directories.push(path);
+            }
+        }
+    }
+    if !directories
+        .iter()
+        .any(|path| path == std::path::Path::new("/tmp"))
+    {
+        directories.push(std::path::PathBuf::from("/tmp"));
+    }
+    directories
+}
+
+#[cfg(windows)]
+fn bind_windows(host: Arc<dyn RpcHost>) -> Result<RpcServer, RpcError> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    for index in 0..10 {
+        let path = format!(r"\\.\pipe\discord-ipc-{index}");
+        match ServerOptions::new().first_pipe_instance(true).create(&path) {
+            Ok(server) => {
+                return Ok(RpcServer {
+                    host,
+                    listener: Listener::Windows {
+                        server,
+                        path: path.clone(),
+                    },
+                    path,
+                })
+            }
+            Err(_) => {}
+        }
+    }
+    Err(RpcError::new(
+        1001,
+        "all discord IPC pipes are already in use",
+    ))
+}
+
+#[cfg(unix)]
+async fn run_unix(host: Arc<dyn RpcHost>, listener: tokio::net::UnixListener) {
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+                let host = Arc::clone(&host);
+                tasks.spawn(async move {
+                    handle_connection(stream, host, connection).await;
+                });
+            }
+            Err(error) => {
+                eprintln!("[rpc] accept failed: {error}");
+                break;
+            }
+        }
+    }
+    tasks.abort_all();
+}
+
+#[cfg(windows)]
+async fn run_windows(
+    host: Arc<dyn RpcHost>,
+    mut server: tokio::net::windows::named_pipe::NamedPipeServer,
+    path: String,
+) {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        if let Err(error) = server.connect().await {
+            eprintln!("[rpc] pipe connect failed: {error}");
+            break;
+        }
+        let next = match ServerOptions::new().create(&path) {
+            Ok(server) => server,
+            Err(error) => {
+                eprintln!("[rpc] pipe create failed: {error}");
+                break;
+            }
+        };
+        let connected = std::mem::replace(&mut server, next);
+        let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+        let host = Arc::clone(&host);
+        tasks.spawn(async move {
+            handle_connection(connected, host, connection).await;
+        });
+    }
+    tasks.abort_all();
+}
+
+async fn handle_connection<S>(mut stream: S, host: Arc<dyn RpcHost>, connection: u64)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if let Err(error) = connection_loop(&mut stream, &*host, connection).await {
+        eprintln!("[rpc] connection {connection} closed: {error}");
+    }
+    host.connection_closed(connection).await;
+}
+
+async fn connection_loop<S>(
+    stream: &mut S,
+    host: &dyn RpcHost,
+    connection: u64,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some((opcode, payload)) = read_frame(stream).await? else {
+        return Ok(());
+    };
+    if opcode != OP_HANDSHAKE {
+        close_with(stream, 4004, "expected a handshake").await;
+        return Ok(());
+    }
+    let Ok(handshake) = serde_json::from_slice::<Handshake>(&payload) else {
+        close_with(stream, 4005, "invalid handshake").await;
+        return Ok(());
+    };
+    if handshake.v != 1 {
+        close_with(stream, 4004, "unsupported RPC version").await;
+        return Ok(());
+    }
+    if handshake.client_id.trim().is_empty() {
+        close_with(stream, 4000, "missing client ID").await;
+        return Ok(());
+    }
+
+    let application = host.resolve_application(&handshake.client_id).await;
+    let Some(user) = host.ready_user().await else {
+        close_with(stream, 4003, "not logged in").await;
+        return Ok(());
+    };
+
+    let ready = json!({
+        "cmd": "DISPATCH",
+        "evt": "READY",
+        "data": {
+            "v": 1,
+            "config": {
+                "cdn_host": "cdn.discordapp.com",
+                "api_endpoint": "//discord.com/api",
+                "environment": "production",
+            },
+            "user": user,
+        },
+    });
+    write_json(stream, &ready).await?;
+
+    loop {
+        let Some((opcode, payload)) = read_frame(stream).await? else {
+            break;
+        };
+        match opcode {
+            OP_PING => write_frame(stream, OP_PONG, &payload).await?,
+            OP_CLOSE => break,
+            OP_FRAME => {
+                let Ok(request) = serde_json::from_slice::<RpcRequest>(&payload) else {
+                    send_error(stream, "", None, 4000, "invalid payload").await?;
+                    continue;
+                };
+                handle_request(stream, host, connection, &application, &user, request).await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn handle_request<S>(
+    stream: &mut S,
+    host: &dyn RpcHost,
+    connection: u64,
+    application: &RpcApplication,
+    user: &RpcUser,
+    request: RpcRequest,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    match request.cmd.as_str() {
+        "SET_ACTIVITY" => {
+            let args = request.args.unwrap_or_else(|| json!({}));
+            let pid = args.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let activity = match args.get("activity") {
+                Some(Value::Null) | None => None,
+                Some(activity) => Some(activity.clone()),
+            };
+            match host
+                .set_activity(connection, pid, application.clone(), activity)
+                .await
+            {
+                Ok(result) => {
+                    write_json(
+                        stream,
+                        &json!({
+                            "cmd": "SET_ACTIVITY",
+                            "data": result,
+                            "nonce": request.nonce,
+                        }),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_error(
+                        stream,
+                        "SET_ACTIVITY",
+                        request.nonce.as_deref(),
+                        error.code,
+                        &error.message,
+                    )
+                    .await?;
+                }
+            }
+        }
+        "GET_USER" => {
+            write_json(
+                stream,
+                &json!({
+                    "cmd": "GET_USER",
+                    "data": user,
+                    "nonce": request.nonce,
+                }),
+            )
+            .await?;
+        }
+        "AUTHORIZE"
+        | "AUTHENTICATE"
+        | "GET_GUILDS"
+        | "GET_GUILD"
+        | "GET_CHANNELS"
+        | "GET_CHANNEL"
+        | "GET_VOICE_SETTINGS"
+        | "SET_VOICE_SETTINGS"
+        | "SELECT_VOICE_CHANNEL"
+        | "GET_SELECTED_VOICE_CHANNEL"
+        | "SUBSCRIBE"
+        | "UNSUBSCRIBE"
+        | "SET_USER_VOICE_SETTINGS"
+        | "SEND_ACTIVITY_JOIN_INVITE"
+        | "CLOSE_ACTIVITY_REQUEST" => {
+            send_error(
+                stream,
+                &request.cmd,
+                request.nonce.as_deref(),
+                4006,
+                "not authenticated",
+            )
+            .await?;
+        }
+        _ => {
+            send_error(
+                stream,
+                &request.cmd,
+                request.nonce.as_deref(),
+                4002,
+                "invalid command",
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct Handshake {
+    v: u32,
+    client_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcRequest {
+    cmd: String,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    args: Option<Value>,
+}
+
+async fn read_frame<S>(stream: &mut S) -> std::io::Result<Option<(u32, Vec<u8>)>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut header = [0u8; 8];
+    match stream.read_exact(&mut header[..4]).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    stream.read_exact(&mut header[4..]).await?;
+    let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    if length > MAX_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RPC frame exceeds the maximum size",
+        ));
+    }
+    let mut payload = vec![0u8; length];
+    stream.read_exact(&mut payload).await?;
+    Ok(Some((opcode, payload)))
+}
+
+async fn write_frame<S>(stream: &mut S, opcode: u32, payload: &[u8]) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let mut header = [0u8; 8];
+    header[..4].copy_from_slice(&opcode.to_le_bytes());
+    header[4..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    stream.write_all(&header).await?;
+    stream.write_all(payload).await?;
+    stream.flush().await
+}
+
+async fn write_json<S>(stream: &mut S, value: &Value) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let payload = serde_json::to_vec(value).unwrap_or_default();
+    write_frame(stream, OP_FRAME, &payload).await
+}
+
+async fn close_with<S>(stream: &mut S, code: u32, message: &str)
+where
+    S: AsyncWrite + Unpin,
+{
+    let payload = json!({ "code": code, "message": message }).to_string();
+    let _ = write_frame(stream, OP_CLOSE, payload.as_bytes()).await;
+}
+
+async fn send_error<S>(
+    stream: &mut S,
+    cmd: &str,
+    nonce: Option<&str>,
+    code: u32,
+    message: &str,
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    write_json(
+        stream,
+        &json!({
+            "cmd": cmd,
+            "evt": "ERROR",
+            "data": { "code": code, "message": message },
+            "nonce": nonce,
+        }),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    type RecordedActivity = (u64, u32, RpcApplication, Option<Value>);
+
+    #[derive(Default)]
+    struct MockHost {
+        user: Option<RpcUser>,
+        activities: Mutex<Vec<RecordedActivity>>,
+        closed: Mutex<Vec<u64>>,
+    }
+
+    impl MockHost {
+        fn logged_in() -> Self {
+            Self {
+                user: Some(RpcUser {
+                    id: "42".to_string(),
+                    username: "tester".to_string(),
+                    discriminator: "0".to_string(),
+                    global_name: Some("Tester".to_string()),
+                    avatar: None,
+                    bot: false,
+                }),
+                ..Default::default()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RpcHost for MockHost {
+        async fn ready_user(&self) -> Option<RpcUser> {
+            self.user.clone()
+        }
+
+        async fn resolve_application(&self, client_id: &str) -> RpcApplication {
+            RpcApplication {
+                id: client_id.to_string(),
+                name: "Test App".to_string(),
+                icon: None,
+            }
+        }
+
+        async fn set_activity(
+            &self,
+            connection: u64,
+            pid: u32,
+            application: RpcApplication,
+            activity: Option<Value>,
+        ) -> Result<Option<Value>, RpcError> {
+            self.activities
+                .lock()
+                .unwrap()
+                .push((connection, pid, application, activity.clone()));
+            Ok(activity)
+        }
+
+        async fn connection_closed(&self, connection: u64) {
+            self.closed.lock().unwrap().push(connection);
+        }
+    }
+
+    async fn handshake<S>(stream: &mut S)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        write_frame(stream, OP_HANDSHAKE, br#"{"v":1,"client_id":"123"}"#)
+            .await
+            .unwrap();
+        let (opcode, payload) = read_frame(stream).await.unwrap().unwrap();
+        assert_eq!(opcode, OP_FRAME);
+        let value: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(value["evt"], "READY");
+    }
+
+    #[tokio::test]
+    async fn frames_round_trip() {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let payload = br#"{"cmd":"PING"}"#.to_vec();
+        let expected = payload.clone();
+        tokio::spawn(async move {
+            write_frame(&mut writer, OP_FRAME, &payload).await.unwrap();
+        });
+        let (opcode, read) = read_frame(&mut reader).await.unwrap().unwrap();
+        assert_eq!(opcode, OP_FRAME);
+        assert_eq!(read, expected);
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_are_rejected() {
+        let (mut writer, mut reader) = tokio::io::duplex(1024);
+        let mut header = [0u8; 8];
+        header[..4].copy_from_slice(&OP_FRAME.to_le_bytes());
+        header[4..].copy_from_slice(&((MAX_FRAME + 1) as u32).to_le_bytes());
+        tokio::spawn(async move {
+            writer.write_all(&header).await.unwrap();
+        });
+        assert!(read_frame(&mut reader).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn handshake_and_set_activity() {
+        let host = Arc::new(MockHost::logged_in());
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move { handle_connection(server, host, 7).await }
+        });
+
+        handshake(&mut client).await;
+        write_frame(
+            &mut client,
+            OP_FRAME,
+            br#"{"cmd":"SET_ACTIVITY","nonce":"n1","args":{"pid":99,"activity":{"details":"Testing"}}}"#,
+        )
+        .await
+        .unwrap();
+        let (opcode, payload) = read_frame(&mut client).await.unwrap().unwrap();
+        assert_eq!(opcode, OP_FRAME);
+        let response: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(response["cmd"], "SET_ACTIVITY");
+        assert_eq!(response["nonce"], "n1");
+        assert_eq!(response["data"]["details"], "Testing");
+
+        {
+            let recorded = host.activities.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, 7);
+            assert_eq!(recorded[0].1, 99);
+            assert_eq!(recorded[0].2.name, "Test App");
+        }
+
+        write_frame(&mut client, OP_CLOSE, b"{}").await.unwrap();
+        drop(client);
+        task.await.unwrap();
+        assert_eq!(host.closed.lock().unwrap().as_slice(), &[7]);
+    }
+
+    #[tokio::test]
+    async fn unsupported_commands_return_errors() {
+        let host = Arc::new(MockHost::logged_in());
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move { handle_connection(server, host, 9).await }
+        });
+
+        handshake(&mut client).await;
+        write_frame(
+            &mut client,
+            OP_FRAME,
+            br#"{"cmd":"GET_GUILDS","nonce":"n2"}"#,
+        )
+        .await
+        .unwrap();
+        let (_, payload) = read_frame(&mut client).await.unwrap().unwrap();
+        let response: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(response["evt"], "ERROR");
+        assert_eq!(response["data"]["code"], 4006);
+
+        write_frame(&mut client, OP_CLOSE, b"{}").await.unwrap();
+        drop(client);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handshake_requires_a_session() {
+        let host = Arc::new(MockHost::default());
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move { handle_connection(server, host, 11).await }
+        });
+
+        write_frame(&mut client, OP_HANDSHAKE, br#"{"v":1,"client_id":"123"}"#)
+            .await
+            .unwrap();
+        let (opcode, payload) = read_frame(&mut client).await.unwrap().unwrap();
+        assert_eq!(opcode, OP_CLOSE);
+        let close: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(close["code"], 4003);
+        drop(client);
+        task.await.unwrap();
+    }
+}

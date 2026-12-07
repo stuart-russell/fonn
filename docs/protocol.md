@@ -41,6 +41,9 @@ If the engine was started with `--token`, the same token must be supplied in
 | `voice.deafen` | `deafened` (bool) | `{"ok":true}` |
 | `voice.devices` | — | `{input, output, input_selected, output_selected}` |
 | `voice.set_devices` | optional `input`, optional `output` (string or null) | `{"ok":true}` |
+| `rpc.status` | — | `{enabled, path, error}` |
+| `rpc.activity` | — | `{activity}` (the active Rich Presence or null) |
+| `rpc.set_enabled` | `enabled` (bool) | `{ok, status}` |
 | `rest.request` | `method`, `path`, optional `body` | raw JSON result |
 | `subscribe` | `topics` | `{"subscribed":true}` (events are broadcast to every connection) |
 
@@ -58,6 +61,11 @@ selections, for example:
 
 Audio never crosses the protocol: frontends only issue these commands and
 observe the voice events below.
+
+The local Rich Presence RPC listener is controlled with `rpc.set_enabled`;
+`rpc.status` reports whether it is listening and which `discord-ipc-*` path it
+owns. Games connect to that path directly and never talk to the engine
+protocol. `rpc.activity` is the activity currently published from RPC.
 
 `rest.request` is the escape hatch for the admin surface (roles, bans, invites,
 server settings, audit log, etc.). `path` must be a relative Discord API path
@@ -85,8 +93,13 @@ Events are pushed to every connected client:
 Event names: `message.create`, `message.update`, `message.delete`,
 `message.delete_bulk`, `presence.init`, `presence.update`, `voice.state`,
 `voice.server_update`, `voice.connected`, `voice.disconnected`, `voice.error`,
-`voice.self_state`, `voice.mic_level`, `members.ready`, `guild_folders.updated`,
-`servers.updated`, `notification`.
+`voice.self_state`, `voice.mic_level`, `rpc.status`, `rpc.activity`,
+`members.ready`, `guild_folders.updated`, `servers.updated`, `notification`.
+
+`rpc.status` reports `{enabled, path, error}` when the Rich Presence listener
+starts, stops, or cannot bind. `rpc.activity` reports `{activity}` whenever the
+active Rich Presence is set, replaced, cleared, or freed by a disconnecting RPC
+client.
 
 `voice.self_state` reports `{guild_id, channel_id, muted, deafened}` whenever the
 connection or the user's mute/deafen flags change. `voice.mic_level` reports

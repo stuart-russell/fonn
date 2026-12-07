@@ -70,6 +70,7 @@ See `docs/protocol.md`.
 | `fonn-state` | gateway state and member summaries |
 | `fonn-store` | SQLite cache, settings and settings-proto |
 | `fonn-runtime` | sessions, auth orchestration, command surface |
+| `fonn-rpc` | Discord-compatible local RPC listener for Rich Presence |
 | `fonn-voice` | voice transport on songbird's driver: join/leave, mic capture and playback |
 | `fonn-client` | Rust client over the protocol |
 | `fonn-engine` | the bundled engine process |
@@ -81,6 +82,6 @@ See `docs/protocol.md`.
 Extracted from Chord. The engine currently supports auth/session, gateway
 events, home/channels/messages, friends, DMs, presence, voice join/leave with
 microphone capture, received-audio playback, mute/deafen, a live mic level and
-hot-swappable audio devices, and the full admin surface through the
-`rest.request` escape hatch. Rust, Python and C clients are included. Video,
-Activities and RPC follow in later milestones.
+hot-swappable audio devices, local Rich Presence RPC, and the full admin surface
+through the `rest.request` escape hatch. Rust, Python and C clients are
+included. Video and screen share follow in later milestones.
