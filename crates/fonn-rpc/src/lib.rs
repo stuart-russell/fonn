@@ -4,6 +4,7 @@
 //! command slice (`SET_ACTIVITY`, `GET_USER`). The host side (session state,
 //! gateway presence, application lookup) is supplied by the embedding runtime.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -276,10 +277,17 @@ pub trait RpcHost: Send + Sync {
     async fn connection_closed(&self, connection: u64);
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcEvent {
+    pub evt: String,
+    pub data: Value,
+}
+
 pub struct RpcServer {
     host: Arc<dyn RpcHost>,
     listener: Listener,
     path: String,
+    events: tokio::sync::broadcast::Sender<RpcEvent>,
 }
 
 pub struct RpcHandle {
@@ -317,19 +325,22 @@ enum Listener {
 }
 
 impl RpcServer {
-    /// Bind the first free `discord-ipc-*` name.
-    pub async fn bind(host: Arc<dyn RpcHost>) -> Result<RpcServer, RpcError> {
+    /// Bind the first free `discord-ipc-*` name using the supplied event bus.
+    pub async fn bind(
+        host: Arc<dyn RpcHost>,
+        events: tokio::sync::broadcast::Sender<RpcEvent>,
+    ) -> Result<RpcServer, RpcError> {
         #[cfg(unix)]
         {
-            bind_unix(host).await
+            bind_unix(host, events).await
         }
         #[cfg(windows)]
         {
-            bind_windows(host)
+            bind_windows(host, events)
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = host;
+            let _ = (host, events);
             Err(RpcError::new(1001, "RPC is not supported on this platform"))
         }
     }
@@ -338,25 +349,33 @@ impl RpcServer {
         &self.path
     }
 
+    pub fn events(&self) -> tokio::sync::broadcast::Sender<RpcEvent> {
+        self.events.clone()
+    }
+
     pub fn spawn(self) -> RpcHandle {
         let path = self.path.clone();
         let host = self.host;
+        let events = self.events;
         #[cfg(unix)]
         let task = {
             let Listener::Unix(listener) = self.listener;
-            tokio::spawn(run_unix(host, listener))
+            tokio::spawn(run_unix(host, listener, events))
         };
         #[cfg(windows)]
         let task = {
             let Listener::Windows { server, path } = self.listener;
-            tokio::spawn(run_windows(host, server, path))
+            tokio::spawn(run_windows(host, server, path, events))
         };
         RpcHandle { path, task }
     }
 }
 
 #[cfg(unix)]
-async fn bind_unix(host: Arc<dyn RpcHost>) -> Result<RpcServer, RpcError> {
+async fn bind_unix(
+    host: Arc<dyn RpcHost>,
+    events: tokio::sync::broadcast::Sender<RpcEvent>,
+) -> Result<RpcServer, RpcError> {
     use std::os::unix::fs::PermissionsExt;
 
     for directory in rpc_directories() {
@@ -369,6 +388,7 @@ async fn bind_unix(host: Arc<dyn RpcHost>) -> Result<RpcServer, RpcError> {
                         host,
                         listener: Listener::Unix(listener),
                         path: path.to_string_lossy().into_owned(),
+                        events: events.clone(),
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
@@ -385,6 +405,7 @@ async fn bind_unix(host: Arc<dyn RpcHost>) -> Result<RpcServer, RpcError> {
                                 host,
                                 listener: Listener::Unix(listener),
                                 path: path.to_string_lossy().into_owned(),
+                                events: events.clone(),
                             });
                         }
                     }
@@ -420,7 +441,10 @@ fn rpc_directories() -> Vec<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-fn bind_windows(host: Arc<dyn RpcHost>) -> Result<RpcServer, RpcError> {
+fn bind_windows(
+    host: Arc<dyn RpcHost>,
+    events: tokio::sync::broadcast::Sender<RpcEvent>,
+) -> Result<RpcServer, RpcError> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     for index in 0..10 {
@@ -434,6 +458,7 @@ fn bind_windows(host: Arc<dyn RpcHost>) -> Result<RpcServer, RpcError> {
                         path: path.clone(),
                     },
                     path,
+                    events,
                 })
             }
             Err(_) => {}
@@ -446,15 +471,20 @@ fn bind_windows(host: Arc<dyn RpcHost>) -> Result<RpcServer, RpcError> {
 }
 
 #[cfg(unix)]
-async fn run_unix(host: Arc<dyn RpcHost>, listener: tokio::net::UnixListener) {
+async fn run_unix(
+    host: Arc<dyn RpcHost>,
+    listener: tokio::net::UnixListener,
+    events: tokio::sync::broadcast::Sender<RpcEvent>,
+) {
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
                 let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
                 let host = Arc::clone(&host);
+                let events = events.subscribe();
                 tasks.spawn(async move {
-                    handle_connection(stream, host, connection).await;
+                    handle_connection(stream, host, connection, events).await;
                 });
             }
             Err(error) => {
@@ -471,6 +501,7 @@ async fn run_windows(
     host: Arc<dyn RpcHost>,
     mut server: tokio::net::windows::named_pipe::NamedPipeServer,
     path: String,
+    events: tokio::sync::broadcast::Sender<RpcEvent>,
 ) {
     use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -490,54 +521,64 @@ async fn run_windows(
         let connected = std::mem::replace(&mut server, next);
         let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
         let host = Arc::clone(&host);
+        let events = events.subscribe();
         tasks.spawn(async move {
-            handle_connection(connected, host, connection).await;
+            handle_connection(connected, host, connection, events).await;
         });
     }
     tasks.abort_all();
 }
 
-async fn handle_connection<S>(mut stream: S, host: Arc<dyn RpcHost>, connection: u64)
-where
+async fn handle_connection<S>(
+    stream: S,
+    host: Arc<dyn RpcHost>,
+    connection: u64,
+    events: tokio::sync::broadcast::Receiver<RpcEvent>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if let Err(error) = connection_loop(&mut stream, &*host, connection).await {
+    let (read, write) = tokio::io::split(stream);
+    let writer = tokio::sync::Mutex::new(write);
+    if let Err(error) = connection_loop(read, &writer, &*host, connection, events).await {
         eprintln!("[rpc] connection {connection} closed: {error}");
     }
     host.connection_closed(connection).await;
 }
 
-async fn connection_loop<S>(
-    stream: &mut S,
+async fn connection_loop<R, W>(
+    mut read: R,
+    writer: &tokio::sync::Mutex<W>,
     host: &dyn RpcHost,
     connection: u64,
+    mut events: tokio::sync::broadcast::Receiver<RpcEvent>,
 ) -> std::io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send,
 {
-    let Some((opcode, payload)) = read_frame(stream).await? else {
+    let Some((opcode, payload)) = read_frame(&mut read).await? else {
         return Ok(());
     };
     if opcode != OP_HANDSHAKE {
-        close_with(stream, 4004, "expected a handshake").await;
+        close_with_locked(writer, 4004, "expected a handshake").await;
         return Ok(());
     }
     let Ok(handshake) = serde_json::from_slice::<Handshake>(&payload) else {
-        close_with(stream, 4005, "invalid handshake").await;
+        close_with_locked(writer, 4005, "invalid handshake").await;
         return Ok(());
     };
     if handshake.v != 1 {
-        close_with(stream, 4004, "unsupported RPC version").await;
+        close_with_locked(writer, 4004, "unsupported RPC version").await;
         return Ok(());
     }
     if handshake.client_id.trim().is_empty() {
-        close_with(stream, 4000, "missing client ID").await;
+        close_with_locked(writer, 4000, "missing client ID").await;
         return Ok(());
     }
 
     let application = host.resolve_application(&handshake.client_id).await;
     let Some(user) = host.ready_user().await else {
-        close_with(stream, 4003, "not logged in").await;
+        close_with_locked(writer, 4003, "not logged in").await;
         return Ok(());
     };
 
@@ -554,49 +595,93 @@ where
             "user": user,
         },
     });
-    write_json(stream, &ready).await?;
+    write_json_locked(writer, &ready).await?;
 
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+    let reader = tokio::spawn(read_loop(read, frame_tx));
     let mut scopes: Option<Vec<String>> = None;
+    let mut subscriptions: HashMap<String, Value> = HashMap::new();
+
     loop {
-        let Some((opcode, payload)) = read_frame(stream).await? else {
-            break;
-        };
-        match opcode {
-            OP_PING => write_frame(stream, OP_PONG, &payload).await?,
-            OP_CLOSE => break,
-            OP_FRAME => {
-                let Ok(request) = serde_json::from_slice::<RpcRequest>(&payload) else {
-                    send_error(stream, "", None, 4000, "invalid payload").await?;
-                    continue;
+        tokio::select! {
+            maybe = frame_rx.recv() => {
+                let Some((opcode, payload)) = maybe else {
+                    break;
                 };
-                handle_request(
-                    stream,
-                    host,
-                    connection,
-                    &application,
-                    &user,
-                    &mut scopes,
-                    request,
-                )
-                .await?;
+                match opcode {
+                    OP_PING => write_frame_locked(writer, OP_PONG, &payload).await?,
+                    OP_CLOSE => break,
+                    OP_FRAME => {
+                        let Ok(request) = serde_json::from_slice::<RpcRequest>(&payload) else {
+                            send_error_locked(writer, "", None, 4000, "invalid payload").await?;
+                            continue;
+                        };
+                        handle_request(
+                            writer,
+                            host,
+                            connection,
+                            &application,
+                            &user,
+                            &mut scopes,
+                            &mut subscriptions,
+                            request,
+                        )
+                        .await?;
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
+            event = events.recv() => {
+                match event {
+                    Ok(event) => {
+                        if let Some(args) = subscriptions.get(&event.evt) {
+                            if event_matches(args, &event.data) {
+                                write_json_locked(
+                                    writer,
+                                    &json!({
+                                        "cmd": "DISPATCH",
+                                        "evt": event.evt,
+                                        "data": event.data,
+                                    }),
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
     }
+    reader.abort();
     Ok(())
 }
 
-async fn handle_request<S>(
-    stream: &mut S,
+async fn read_loop<R>(mut read: R, frames: tokio::sync::mpsc::UnboundedSender<(u32, Vec<u8>)>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    while let Ok(Some(frame)) = read_frame(&mut read).await {
+        if frames.send(frame).is_err() {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_request<W>(
+    writer: &tokio::sync::Mutex<W>,
     host: &dyn RpcHost,
     connection: u64,
     application: &RpcApplication,
     user: &RpcUser,
     scopes: &mut Option<Vec<String>>,
+    subscriptions: &mut HashMap<String, Value>,
     request: RpcRequest,
 ) -> std::io::Result<()>
 where
-    S: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin,
 {
     let cmd = request.cmd.as_str();
     let nonce = request.nonce.as_deref();
@@ -613,20 +698,20 @@ where
                 .await
             {
                 Ok(result) => {
-                    write_json(
-                        stream,
+                    write_json_locked(
+                        writer,
                         &json!({ "cmd": "SET_ACTIVITY", "data": result, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
         "GET_USER" => {
-            write_json(
-                stream,
+            write_json_locked(
+                writer,
                 &json!({ "cmd": "GET_USER", "data": user, "nonce": nonce }),
             )
             .await?;
@@ -634,13 +719,13 @@ where
         "AUTHENTICATE" => {
             let args = request.args.unwrap_or_else(|| json!({}));
             let Some(access_token) = args.get("access_token").and_then(Value::as_str) else {
-                send_error(stream, cmd, nonce, 4000, "access_token is required").await?;
+                send_error_locked(writer, cmd, nonce, 4000, "access_token is required").await?;
                 return Ok(());
             };
             match host.authenticate(connection, access_token).await {
                 Ok(auth) if auth.application.id != application.id => {
-                    send_error(
-                        stream,
+                    send_error_locked(
+                        writer,
                         cmd,
                         nonce,
                         4009,
@@ -650,20 +735,19 @@ where
                 }
                 Ok(auth) => {
                     *scopes = Some(auth.scopes.clone());
-                    write_json(
-                        stream,
+                    write_json_locked(
+                        writer,
                         &json!({ "cmd": "AUTHENTICATE", "data": auth, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
         "AUTHORIZE" => {
-            send_error(
-                stream,
+            send_error_locked(writer,
                 cmd,
                 nonce,
                 5000,
@@ -673,167 +757,167 @@ where
         }
         "GET_GUILDS" => {
             if !allowed(scopes, &["rpc"]) {
-                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                send_error_locked(writer, cmd, nonce, 4006, "not authorized").await?;
                 return Ok(());
             }
             match host.guilds().await {
                 Ok(guilds) => {
-                    write_json(
-                        stream,
+                    write_json_locked(
+                        writer,
                         &json!({ "cmd": cmd, "data": { "guilds": guilds }, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
         "GET_GUILD" => {
             if !allowed(scopes, &["rpc"]) {
-                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                send_error_locked(writer, cmd, nonce, 4006, "not authorized").await?;
                 return Ok(());
             }
             let args = match parse_args::<GuildArgs>(request.args) {
                 Ok(args) => args,
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                     return Ok(());
                 }
             };
             match host.guild(&args.guild_id).await {
                 Ok(guild) => {
-                    write_json(
-                        stream,
+                    write_json_locked(
+                        writer,
                         &json!({ "cmd": cmd, "data": guild, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
         "GET_CHANNELS" => {
             if !allowed(scopes, &["rpc"]) {
-                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                send_error_locked(writer, cmd, nonce, 4006, "not authorized").await?;
                 return Ok(());
             }
             let args = match parse_args::<GuildArgs>(request.args) {
                 Ok(args) => args,
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                     return Ok(());
                 }
             };
             match host.channels(&args.guild_id).await {
                 Ok(channels) => {
-                    write_json(
-                        stream,
+                    write_json_locked(
+                        writer,
                         &json!({ "cmd": cmd, "data": { "channels": channels }, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
         "GET_CHANNEL" => {
             if !allowed(scopes, &["rpc", "guilds", "guilds.channels.read"]) {
-                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                send_error_locked(writer, cmd, nonce, 4006, "not authorized").await?;
                 return Ok(());
             }
             let args = match parse_args::<ChannelArgs>(request.args) {
                 Ok(args) => args,
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                     return Ok(());
                 }
             };
             match host.channel(&args.channel_id).await {
                 Ok(channel) => {
-                    write_json(
-                        stream,
+                    write_json_locked(
+                        writer,
                         &json!({ "cmd": cmd, "data": channel, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
         "GET_VOICE_SETTINGS" => {
             if !allowed(scopes, &["rpc", "rpc.voice.read"]) {
-                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                send_error_locked(writer, cmd, nonce, 4006, "not authorized").await?;
                 return Ok(());
             }
             match host.voice_settings().await {
                 Ok(settings) => {
-                    write_json(
-                        stream,
+                    write_json_locked(
+                        writer,
                         &json!({ "cmd": cmd, "data": settings, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
         "SET_VOICE_SETTINGS" => {
             if !allowed(scopes, &["rpc", "rpc.voice.write"]) {
-                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                send_error_locked(writer, cmd, nonce, 4006, "not authorized").await?;
                 return Ok(());
             }
             let update = match parse_args::<RpcVoiceSettingsUpdate>(request.args) {
                 Ok(update) => update,
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                     return Ok(());
                 }
             };
             match host.set_voice_settings(update).await {
                 Ok(settings) => {
-                    write_json(
-                        stream,
+                    write_json_locked(
+                        writer,
                         &json!({ "cmd": cmd, "data": settings, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
         "GET_SELECTED_VOICE_CHANNEL" => {
             if !allowed(scopes, &["rpc", "rpc.voice.read"]) {
-                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                send_error_locked(writer, cmd, nonce, 4006, "not authorized").await?;
                 return Ok(());
             }
             match host.selected_voice_channel().await {
                 Ok(channel) => {
-                    write_json(
-                        stream,
+                    write_json_locked(
+                        writer,
                         &json!({ "cmd": cmd, "data": channel, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
         "SELECT_VOICE_CHANNEL" => {
             if !allowed(scopes, &["rpc", "rpc.voice.write"]) {
-                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                send_error_locked(writer, cmd, nonce, 4006, "not authorized").await?;
                 return Ok(());
             }
             let args = match parse_args::<SelectVoiceArgs>(request.args) {
                 Ok(args) => args,
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                     return Ok(());
                 }
             };
@@ -842,51 +926,71 @@ where
                 .await
             {
                 Ok(channel) => {
-                    write_json(
-                        stream,
+                    write_json_locked(
+                        writer,
                         &json!({ "cmd": cmd, "data": channel, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
         "SELECT_TEXT_CHANNEL" => {
             if !allowed(scopes, &["rpc"]) {
-                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                send_error_locked(writer, cmd, nonce, 4006, "not authorized").await?;
                 return Ok(());
             }
             let args = match parse_args::<SelectTextArgs>(request.args) {
                 Ok(args) => args,
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                     return Ok(());
                 }
             };
             match host.select_text_channel(args.channel_id.as_deref()).await {
                 Ok(channel) => {
-                    write_json(
-                        stream,
+                    write_json_locked(
+                        writer,
                         &json!({ "cmd": cmd, "data": channel, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    send_error_locked(writer, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
-        "SUBSCRIBE"
-        | "UNSUBSCRIBE"
-        | "SET_USER_VOICE_SETTINGS"
-        | "SEND_ACTIVITY_JOIN_INVITE"
-        | "CLOSE_ACTIVITY_REQUEST" => {
-            send_error(stream, cmd, nonce, 4006, "not supported by this client").await?;
+        "SUBSCRIBE" | "UNSUBSCRIBE" => {
+            let Some(evt) = request.evt.clone() else {
+                send_error_locked(writer, cmd, nonce, 4000, "evt is required").await?;
+                return Ok(());
+            };
+            let Some(required) = event_scopes(&evt) else {
+                send_error_locked(writer, cmd, nonce, 4004, "invalid event").await?;
+                return Ok(());
+            };
+            if !allowed(scopes, required) {
+                send_error_locked(writer, cmd, nonce, 4006, "not authorized").await?;
+                return Ok(());
+            }
+            if cmd == "SUBSCRIBE" {
+                subscriptions.insert(evt.clone(), request.args.unwrap_or_else(|| json!({})));
+            } else {
+                subscriptions.remove(&evt);
+            }
+            write_json_locked(
+                writer,
+                &json!({ "cmd": cmd, "data": { "evt": evt }, "nonce": nonce }),
+            )
+            .await?;
+        }
+        "SET_USER_VOICE_SETTINGS" | "SEND_ACTIVITY_JOIN_INVITE" | "CLOSE_ACTIVITY_REQUEST" => {
+            send_error_locked(writer, cmd, nonce, 4006, "not supported by this client").await?;
         }
         _ => {
-            send_error(stream, cmd, nonce, 4002, "invalid command").await?;
+            send_error_locked(writer, cmd, nonce, 4002, "invalid command").await?;
         }
     }
     Ok(())
@@ -899,6 +1003,28 @@ fn allowed(scopes: &Option<Vec<String>>, required: &[&str]) -> bool {
     scopes
         .iter()
         .any(|scope| scope == "rpc" || required.contains(&scope.as_str()))
+}
+
+fn event_scopes(evt: &str) -> Option<&'static [&'static str]> {
+    match evt {
+        "VOICE_CHANNEL_SELECT"
+        | "VOICE_SETTINGS_UPDATE"
+        | "VOICE_CONNECTION_STATUS"
+        | "VOICE_STATE_CREATE"
+        | "VOICE_STATE_UPDATE"
+        | "VOICE_STATE_DELETE"
+        | "SPEAKING_START"
+        | "SPEAKING_STOP" => Some(&["rpc", "rpc.voice.read"]),
+        "MESSAGE_CREATE" | "MESSAGE_UPDATE" | "MESSAGE_DELETE" => Some(&["rpc", "messages.read"]),
+        _ => None,
+    }
+}
+
+fn event_matches(args: &Value, data: &Value) -> bool {
+    if let Some(channel_id) = args.get("channel_id").and_then(Value::as_str) {
+        return data.get("channel_id").and_then(Value::as_str) == Some(channel_id);
+    }
+    true
 }
 
 fn parse_args<T: serde::de::DeserializeOwned>(args: Option<Value>) -> Result<T, RpcError> {
@@ -943,6 +1069,8 @@ struct RpcRequest {
     nonce: Option<String>,
     #[serde(default)]
     args: Option<Value>,
+    #[serde(default)]
+    evt: Option<String>,
 }
 
 async fn read_frame<S>(stream: &mut S) -> std::io::Result<Option<(u32, Vec<u8>)>>
@@ -1019,12 +1147,60 @@ where
     .await
 }
 
+async fn write_frame_locked<W>(
+    writer: &tokio::sync::Mutex<W>,
+    opcode: u32,
+    payload: &[u8],
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut guard = writer.lock().await;
+    write_frame(&mut *guard, opcode, payload).await
+}
+
+async fn write_json_locked<W>(writer: &tokio::sync::Mutex<W>, value: &Value) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut guard = writer.lock().await;
+    write_json(&mut *guard, value).await
+}
+
+async fn close_with_locked<W>(writer: &tokio::sync::Mutex<W>, code: u32, message: &str)
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut guard = writer.lock().await;
+    close_with(&mut *guard, code, message).await;
+}
+
+async fn send_error_locked<W>(
+    writer: &tokio::sync::Mutex<W>,
+    cmd: &str,
+    nonce: Option<&str>,
+    code: u32,
+    message: &str,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut guard = writer.lock().await;
+    send_error(&mut *guard, cmd, nonce, code, message).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
 
     type RecordedActivity = (u64, u32, RpcApplication, Option<Value>);
+
+    fn no_events() -> tokio::sync::broadcast::Receiver<RpcEvent> {
+        let (sender, receiver) = tokio::sync::broadcast::channel(1);
+        std::mem::forget(sender);
+        receiver
+    }
 
     #[derive(Default)]
     struct MockHost {
@@ -1219,7 +1395,7 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn({
             let host = Arc::clone(&host);
-            async move { handle_connection(server, host, 7).await }
+            async move { handle_connection(server, host, 7, no_events()).await }
         });
 
         handshake(&mut client).await;
@@ -1257,7 +1433,7 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn({
             let host = Arc::clone(&host);
-            async move { handle_connection(server, host, 9).await }
+            async move { handle_connection(server, host, 9, no_events()).await }
         });
 
         handshake(&mut client).await;
@@ -1294,7 +1470,7 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn({
             let host = Arc::clone(&host);
-            async move { handle_connection(server, host, 13).await }
+            async move { handle_connection(server, host, 13, no_events()).await }
         });
 
         handshake(&mut client).await;
@@ -1364,8 +1540,16 @@ mod tests {
             json!({ "cmd": "SUBSCRIBE", "nonce": "sub", "evt": "VOICE_CHANNEL_SELECT" }),
         )
         .await;
-        assert_eq!(subscribe["evt"], "ERROR");
-        assert_eq!(subscribe["data"]["code"], 4006);
+        assert_eq!(subscribe["cmd"], "SUBSCRIBE");
+        assert_eq!(subscribe["data"]["evt"], "VOICE_CHANNEL_SELECT");
+
+        let unknown = send_request(
+            &mut client,
+            json!({ "cmd": "SUBSCRIBE", "nonce": "bad", "evt": "NOT_AN_EVENT" }),
+        )
+        .await;
+        assert_eq!(unknown["evt"], "ERROR");
+        assert_eq!(unknown["data"]["code"], 4004);
 
         write_frame(&mut client, OP_CLOSE, b"{}").await.unwrap();
         drop(client);
@@ -1374,12 +1558,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subscriptions_receive_and_filter_events() {
+        let host = Arc::new(MockHost::logged_in());
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn({
+            let host = Arc::clone(&host);
+            let events = events.subscribe();
+            async move { handle_connection(server, host, 17, events).await }
+        });
+
+        handshake(&mut client).await;
+        let auth = send_request(
+            &mut client,
+            json!({ "cmd": "AUTHENTICATE", "nonce": "a", "args": { "access_token": "good" } }),
+        )
+        .await;
+        assert_eq!(auth["cmd"], "AUTHENTICATE");
+
+        let subscribed = send_request(
+            &mut client,
+            json!({
+                "cmd": "SUBSCRIBE",
+                "nonce": "s",
+                "evt": "VOICE_STATE_CREATE",
+                "args": { "channel_id": "c1" }
+            }),
+        )
+        .await;
+        assert_eq!(subscribed["data"]["evt"], "VOICE_STATE_CREATE");
+
+        events
+            .send(RpcEvent {
+                evt: "VOICE_STATE_CREATE".to_string(),
+                data: json!({ "channel_id": "c2" }),
+            })
+            .unwrap();
+        let skipped = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            read_frame(&mut client),
+        )
+        .await;
+        assert!(skipped.is_err(), "filtered event should not be delivered");
+
+        events
+            .send(RpcEvent {
+                evt: "VOICE_STATE_CREATE".to_string(),
+                data: json!({ "channel_id": "c1", "user_id": "42" }),
+            })
+            .unwrap();
+        let (opcode, payload) = read_frame(&mut client).await.unwrap().unwrap();
+        assert_eq!(opcode, OP_FRAME);
+        let dispatch: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(dispatch["evt"], "VOICE_STATE_CREATE");
+        assert_eq!(dispatch["data"]["channel_id"], "c1");
+
+        write_frame(&mut client, OP_CLOSE, b"{}").await.unwrap();
+        drop(client);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn authentication_errors_and_scope_checks() {
         let host = Arc::new(MockHost::logged_in());
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn({
             let host = Arc::clone(&host);
-            async move { handle_connection(server, host, 15).await }
+            async move { handle_connection(server, host, 15, no_events()).await }
         });
 
         handshake(&mut client).await;
@@ -1423,7 +1668,7 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn({
             let host = Arc::clone(&host);
-            async move { handle_connection(server, host, 11).await }
+            async move { handle_connection(server, host, 11, no_events()).await }
         });
 
         write_frame(&mut client, OP_HANDSHAKE, br#"{"v":1,"client_id":"123"}"#)

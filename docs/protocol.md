@@ -83,9 +83,18 @@ connection. `rpc` grants every implemented command; narrower scopes include
 `guilds`, `guilds.channels.read`, `rpc.voice.read`, and `rpc.voice.write`.
 `AUTHORIZE` is not implemented because it requires Discord's internal consent
 flow; apps receive a `5000` error telling them to use `AUTHENTICATE`.
-Subscriptions, join/spectate, and message reads remain unsupported. Errors use
-the RPC error event with codes `4000`, `4002`, `4003`, `4005`, `4006`, `4009`,
-`5000`, and `5003` (force required).
+
+RPC clients can subscribe with `SUBSCRIBE`/`UNSUBSCRIBE` (event name in `evt`,
+optional `channel_id` in `args`). Voice events require `rpc` or
+`rpc.voice.read`: `VOICE_CHANNEL_SELECT`, `VOICE_SETTINGS_UPDATE`,
+`VOICE_CONNECTION_STATUS`, `VOICE_STATE_CREATE/UPDATE/DELETE`, and
+`SPEAKING_START/STOP`. Message events require `rpc` or `messages.read`:
+`MESSAGE_CREATE/UPDATE/DELETE`. `ACTIVITY_JOIN`, `ACTIVITY_JOIN_REQUEST`,
+`ACTIVITY_SPECTATE`, and `ACTIVITY_INVITE` are forwarded without a subscription.
+`SEND_ACTIVITY_JOIN_INVITE`, `CLOSE_ACTIVITY_REQUEST`, per-user voice settings,
+push-to-talk, and `AUTHORIZE` remain unsupported. Errors use the RPC error event
+with codes `4000`, `4002`, `4003`, `4004`, `4005`, `4006`, `4009`, `5000`, and
+`5003` (force required).
 
 `rest.request` is the escape hatch for the admin surface (roles, bans, invites,
 server settings, audit log, etc.). `path` must be a relative Discord API path

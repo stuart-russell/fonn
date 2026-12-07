@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use keyring::Entry;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
 
 use fonn_auth::{
@@ -23,13 +23,13 @@ use fonn_model::{
     ServerSummary,
 };
 use fonn_rpc::{
-    RpcApplication, RpcApplicationInfo, RpcAuthentication, RpcChannel, RpcError, RpcGuild,
-    RpcHandle, RpcHost, RpcServer, RpcUser, RpcVoiceDevice, RpcVoiceIo, RpcVoiceSettings,
+    RpcApplication, RpcApplicationInfo, RpcAuthentication, RpcChannel, RpcError, RpcEvent,
+    RpcGuild, RpcHandle, RpcHost, RpcServer, RpcUser, RpcVoiceDevice, RpcVoiceIo, RpcVoiceSettings,
     RpcVoiceSettingsUpdate,
 };
 use fonn_store::Cache;
 pub use fonn_voice::VoiceDevices;
-use fonn_voice::{VoiceConnectionInfo, VoiceManager};
+use fonn_voice::{VoiceConnectionInfo, VoiceEvent, VoiceManager};
 
 const SESSION_ACCOUNT: &str = "discord-token";
 
@@ -196,6 +196,7 @@ struct RuntimeInner {
     rpc_apps: Mutex<HashMap<String, RpcApplication>>,
     rpc_user: Mutex<Option<RpcUser>>,
     rpc_channels: Mutex<HashMap<String, (String, ChannelSummary)>>,
+    rpc_events: tokio::sync::broadcast::Sender<RpcEvent>,
 }
 
 /// A single-account Discord session plus the state and gateway it owns.
@@ -209,6 +210,7 @@ impl Runtime {
             .await
             .map_err(|e| LoginError::Other(format!("cache open failed: {e}")))?;
         let state = Arc::new(GatewayState::new());
+        let (rpc_events, _) = tokio::sync::broadcast::channel(512);
         let (voice_tx, voice_rx) = tokio::sync::mpsc::unbounded_channel();
         let voice = Arc::new(VoiceManager::new());
         let voice_state = Arc::new(Mutex::new(VoiceSelfState::default()));
@@ -216,16 +218,24 @@ impl Runtime {
         let events = Arc::new(RuntimeEventSink {
             sink: Arc::clone(&config.event_sink),
             voice_tx: voice_tx.clone(),
+            state: Arc::clone(&state),
+            rpc_events: rpc_events.clone(),
         });
         tokio::spawn(voice_task(
             voice_rx,
             Arc::clone(&voice),
             Arc::clone(&voice_state),
+            rpc_events.clone(),
             Arc::clone(&config.event_sink),
         ));
         tokio::spawn(voice_level_task(
             Arc::clone(&voice),
             Arc::clone(&config.event_sink),
+        ));
+        tokio::spawn(voice_speaking_task(
+            voice.subscribe(),
+            Arc::clone(&voice_state),
+            rpc_events.clone(),
         ));
         let token_path = config.data_dir.join("session.token");
         let runtime = Runtime {
@@ -250,6 +260,7 @@ impl Runtime {
                 rpc_apps: Mutex::new(HashMap::new()),
                 rpc_user: Mutex::new(None),
                 rpc_channels: Mutex::new(HashMap::new()),
+                rpc_events,
             }),
         };
         runtime.start_rpc().await;
@@ -464,7 +475,7 @@ impl Runtime {
         let host = Arc::new(RuntimeRpcHost {
             inner: Arc::clone(&self.inner),
         });
-        match RpcServer::bind(host).await {
+        match RpcServer::bind(host, self.inner.rpc_events.clone()).await {
             Ok(server) => {
                 let path = server.path().to_string();
                 eprintln!("[rpc] listening on {path}");
@@ -562,6 +573,11 @@ impl Runtime {
                 state.deafened,
             )
             .await;
+        send_rpc_event(
+            &self.inner,
+            "VOICE_CHANNEL_SELECT",
+            json!({ "channel_id": channel_id, "guild_id": guild_id }),
+        );
         Ok(())
     }
 
@@ -590,6 +606,11 @@ impl Runtime {
             self.inner.runtime_sink.as_ref(),
             &self.inner.voice_state.lock().unwrap(),
         );
+        send_rpc_event(
+            &self.inner,
+            "VOICE_CHANNEL_SELECT",
+            json!({ "channel_id": null, "guild_id": guild_id }),
+        );
         Ok(())
     }
 
@@ -603,6 +624,9 @@ impl Runtime {
         self.sync_voice_flags(&state).await;
         let published = self.published_voice_state();
         emit_self_state(self.inner.runtime_sink.as_ref(), &published);
+        let settings =
+            serde_json::to_value(rpc_voice_settings(&self.inner.voice)).unwrap_or(Value::Null);
+        send_rpc_event(&self.inner, "VOICE_SETTINGS_UPDATE", settings);
         Ok(())
     }
 
@@ -616,6 +640,9 @@ impl Runtime {
         self.sync_voice_flags(&state).await;
         let published = self.published_voice_state();
         emit_self_state(self.inner.runtime_sink.as_ref(), &published);
+        let settings =
+            serde_json::to_value(rpc_voice_settings(&self.inner.voice)).unwrap_or(Value::Null);
+        send_rpc_event(&self.inner, "VOICE_SETTINGS_UPDATE", settings);
         Ok(())
     }
 
@@ -638,11 +665,19 @@ impl Runtime {
     }
 
     pub async fn set_voice_input_device(&self, device: Option<String>) -> Result<(), String> {
-        self.inner.voice.set_devices(Some(device), None).await
+        self.inner.voice.set_devices(Some(device), None).await?;
+        let settings =
+            serde_json::to_value(rpc_voice_settings(&self.inner.voice)).unwrap_or(Value::Null);
+        send_rpc_event(&self.inner, "VOICE_SETTINGS_UPDATE", settings);
+        Ok(())
     }
 
     pub async fn set_voice_output_device(&self, device: Option<String>) -> Result<(), String> {
-        self.inner.voice.set_devices(None, Some(device)).await
+        self.inner.voice.set_devices(None, Some(device)).await?;
+        let settings =
+            serde_json::to_value(rpc_voice_settings(&self.inner.voice)).unwrap_or(Value::Null);
+        send_rpc_event(&self.inner, "VOICE_SETTINGS_UPDATE", settings);
+        Ok(())
     }
 
     async fn sync_voice_flags(&self, state: &VoiceSelfState) {
@@ -719,11 +754,113 @@ async fn start_gateway(inner: &Arc<RuntimeInner>, token: &str) {
 struct RuntimeEventSink {
     sink: Arc<dyn EventSink>,
     voice_tx: tokio::sync::mpsc::UnboundedSender<VoiceSignal>,
+    state: Arc<GatewayState>,
+    rpc_events: tokio::sync::broadcast::Sender<RpcEvent>,
+}
+
+impl RuntimeEventSink {
+    fn rpc_event(&self, event: &GatewayEvent) -> Option<(String, Value)> {
+        match event {
+            GatewayEvent::VoiceStateUpdate(payload) => {
+                let evt = match (&payload.previous_channel_id, &payload.channel_id) {
+                    (None, Some(_)) => "VOICE_STATE_CREATE",
+                    (Some(_), Some(_)) => "VOICE_STATE_UPDATE",
+                    (Some(_), None) => "VOICE_STATE_DELETE",
+                    (None, None) => return None,
+                };
+                let user = self
+                    .state
+                    .users
+                    .read()
+                    .unwrap()
+                    .get(&payload.user_id)
+                    .cloned();
+                let name = user
+                    .as_ref()
+                    .map(|user| user.name.clone())
+                    .unwrap_or_default();
+                let user_json = user
+                    .map(|user| {
+                        json!({
+                            "id": user.id,
+                            "username": user.name,
+                            "discriminator": "0",
+                            "avatar": null,
+                            "bot": false,
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        json!({
+                            "id": payload.user_id,
+                            "username": payload.user_id,
+                            "discriminator": "0",
+                            "avatar": null,
+                            "bot": false,
+                        })
+                    });
+                let channel_id = payload
+                    .channel_id
+                    .clone()
+                    .or_else(|| payload.previous_channel_id.clone());
+                Some((
+                    evt.to_string(),
+                    json!({
+                        "channel_id": channel_id,
+                        "user": user_json,
+                        "nick": name,
+                        "voice_state": {
+                            "self_mute": payload.self_mute,
+                            "self_deaf": payload.self_deaf,
+                            "mute": false,
+                            "deaf": false,
+                            "suppress": false,
+                        },
+                        "volume": 100,
+                        "mute": false,
+                        "pan": { "left": 1.0, "right": 1.0 },
+                    }),
+                ))
+            }
+            GatewayEvent::MessageCreate(payload) => Some((
+                "MESSAGE_CREATE".to_string(),
+                json!({ "channel_id": payload.channel_id, "message": payload.message }),
+            )),
+            GatewayEvent::MessageUpdate(payload) => Some((
+                "MESSAGE_UPDATE".to_string(),
+                json!({ "channel_id": payload.channel_id, "message": payload.message }),
+            )),
+            GatewayEvent::MessageDelete(payload) => Some((
+                "MESSAGE_DELETE".to_string(),
+                json!({
+                    "channel_id": payload.channel_id,
+                    "message": { "id": payload.id },
+                }),
+            )),
+            GatewayEvent::ActivityJoin(data) => Some(("ACTIVITY_JOIN".to_string(), data.clone())),
+            GatewayEvent::ActivityJoinRequest(data) => {
+                Some(("ACTIVITY_JOIN_REQUEST".to_string(), data.clone()))
+            }
+            GatewayEvent::ActivitySpectate(data) => {
+                Some(("ACTIVITY_SPECTATE".to_string(), data.clone()))
+            }
+            GatewayEvent::ActivityInvite(data) => {
+                Some(("ACTIVITY_INVITE".to_string(), data.clone()))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fonn_gateway::EventSink for RuntimeEventSink {
     fn emit(&self, event: GatewayEvent) {
+        if let Some((evt, data)) = self.rpc_event(&event) {
+            let _ = self.rpc_events.send(RpcEvent { evt, data });
+        }
         let event = match event {
+            GatewayEvent::ActivityJoin(_)
+            | GatewayEvent::ActivityJoinRequest(_)
+            | GatewayEvent::ActivitySpectate(_)
+            | GatewayEvent::ActivityInvite(_) => return,
             GatewayEvent::MessageCreate(payload) => RuntimeEvent::MessageCreate(payload),
             GatewayEvent::MessageUpdate(payload) => RuntimeEvent::MessageUpdate(payload),
             GatewayEvent::MessageDelete(payload) => RuntimeEvent::MessageDelete(payload),
@@ -752,6 +889,7 @@ async fn voice_task(
     mut signals: tokio::sync::mpsc::UnboundedReceiver<VoiceSignal>,
     voice: Arc<VoiceManager>,
     voice_state: Arc<Mutex<VoiceSelfState>>,
+    rpc_events: tokio::sync::broadcast::Sender<RpcEvent>,
     sink: Arc<dyn EventSink>,
 ) {
     let mut pending: Option<PendingVoice> = None;
@@ -782,7 +920,7 @@ async fn voice_task(
                         }
                     }
                 }
-                try_voice_connect(&mut pending, &voice, &voice_state, &sink).await;
+                try_voice_connect(&mut pending, &voice, &voice_state, &rpc_events, &sink).await;
             }
             VoiceSignal::Server(payload) => {
                 if let Some(pending) = pending.as_mut() {
@@ -791,7 +929,7 @@ async fn voice_task(
                         pending.endpoint = Some(payload.endpoint);
                     }
                 }
-                try_voice_connect(&mut pending, &voice, &voice_state, &sink).await;
+                try_voice_connect(&mut pending, &voice, &voice_state, &rpc_events, &sink).await;
             }
             VoiceSignal::Leave { guild_id } => {
                 if pending
@@ -802,6 +940,16 @@ async fn voice_task(
                     pending = None;
                 }
                 voice.leave().await;
+                let _ = rpc_events.send(RpcEvent {
+                    evt: "VOICE_CONNECTION_STATUS".to_string(),
+                    data: json!({
+                        "state": "DISCONNECTED",
+                        "hostname": "",
+                        "pings": [],
+                        "average_ping": 0,
+                        "last_ping": 0,
+                    }),
+                });
                 sink.emit(RuntimeEvent::VoiceDisconnected { guild_id });
             }
         }
@@ -823,10 +971,45 @@ async fn voice_level_task(voice: Arc<VoiceManager>, sink: Arc<dyn EventSink>) {
     }
 }
 
+async fn voice_speaking_task(
+    mut events: tokio::sync::broadcast::Receiver<VoiceEvent>,
+    voice_state: Arc<Mutex<VoiceSelfState>>,
+    rpc_events: tokio::sync::broadcast::Sender<RpcEvent>,
+) {
+    loop {
+        match events.recv().await {
+            Ok(VoiceEvent::Speaking {
+                user_id,
+                ssrc,
+                speaking,
+            }) => {
+                let channel_id = voice_state.lock().unwrap().channel_id.clone();
+                let Some(channel_id) = channel_id else {
+                    continue;
+                };
+                let user_id = user_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| ssrc.to_string());
+                let _ = rpc_events.send(RpcEvent {
+                    evt: if speaking {
+                        "SPEAKING_START".to_string()
+                    } else {
+                        "SPEAKING_STOP".to_string()
+                    },
+                    data: json!({ "channel_id": channel_id, "user_id": user_id }),
+                });
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(_) => break,
+        }
+    }
+}
+
 async fn try_voice_connect(
     pending: &mut Option<PendingVoice>,
     voice: &VoiceManager,
     voice_state: &Arc<Mutex<VoiceSelfState>>,
+    rpc_events: &tokio::sync::broadcast::Sender<RpcEvent>,
     sink: &Arc<dyn EventSink>,
 ) {
     let Some(pending_voice) = pending.as_ref() else {
@@ -871,6 +1054,16 @@ async fn try_voice_connect(
             eprintln!("[voice] connected to guild {guild_id} channel {channel_id}");
             let state = voice_state.lock().unwrap().clone();
             emit_self_state(sink.as_ref(), &state);
+            let _ = rpc_events.send(RpcEvent {
+                evt: "VOICE_CONNECTION_STATUS".to_string(),
+                data: json!({
+                    "state": "VOICE_CONNECTED",
+                    "hostname": "",
+                    "pings": [],
+                    "average_ping": 0,
+                    "last_ping": 0,
+                }),
+            });
             sink.emit(RuntimeEvent::VoiceConnected {
                 guild_id,
                 channel_id,
@@ -878,6 +1071,16 @@ async fn try_voice_connect(
         }
         Err(message) => {
             eprintln!("[voice] connection failed for guild {guild_id}: {message}");
+            let _ = rpc_events.send(RpcEvent {
+                evt: "VOICE_CONNECTION_STATUS".to_string(),
+                data: json!({
+                    "state": "DISCONNECTED",
+                    "hostname": "",
+                    "pings": [],
+                    "average_ping": 0,
+                    "last_ping": 0,
+                }),
+            });
             sink.emit(RuntimeEvent::VoiceError { guild_id, message });
             clear_voice_state(voice_state, sink);
         }
@@ -963,6 +1166,51 @@ fn delete_token(service: &str, path: &Path) {
     }
 }
 
+fn send_rpc_event(inner: &RuntimeInner, evt: impl Into<String>, data: Value) {
+    let _ = inner.rpc_events.send(RpcEvent {
+        evt: evt.into(),
+        data,
+    });
+}
+
+fn rpc_voice_settings(voice: &VoiceManager) -> RpcVoiceSettings {
+    let devices = voice.devices();
+    let default = RpcVoiceDevice {
+        id: "default".to_string(),
+        name: "Default".to_string(),
+    };
+    let input_devices = std::iter::once(default.clone())
+        .chain(devices.input.iter().map(|name| RpcVoiceDevice {
+            id: name.clone(),
+            name: name.clone(),
+        }))
+        .collect();
+    let output_devices = std::iter::once(default)
+        .chain(devices.output.iter().map(|name| RpcVoiceDevice {
+            id: name.clone(),
+            name: name.clone(),
+        }))
+        .collect();
+    let mut settings = RpcVoiceSettings::empty();
+    settings.input = RpcVoiceIo {
+        device_id: devices
+            .input_selected
+            .unwrap_or_else(|| "default".to_string()),
+        volume: 100.0,
+        available_devices: input_devices,
+    };
+    settings.output = RpcVoiceIo {
+        device_id: devices
+            .output_selected
+            .unwrap_or_else(|| "default".to_string()),
+        volume: 100.0,
+        available_devices: output_devices,
+    };
+    settings.mute = voice.is_muted();
+    settings.deaf = voice.is_deafened();
+    settings
+}
+
 async fn publish_rpc_activity(inner: &Arc<RuntimeInner>, activity: Option<Value>) {
     if let Some(gateway) = inner.gateway.lock().await.as_ref() {
         gateway.set_activity(activity.clone()).await;
@@ -1020,41 +1268,7 @@ impl RuntimeRpcHost {
     }
 
     fn voice_settings_now(&self) -> RpcVoiceSettings {
-        let devices = self.inner.voice.devices();
-        let default = RpcVoiceDevice {
-            id: "default".to_string(),
-            name: "Default".to_string(),
-        };
-        let input_devices = std::iter::once(default.clone())
-            .chain(devices.input.iter().map(|name| RpcVoiceDevice {
-                id: name.clone(),
-                name: name.clone(),
-            }))
-            .collect();
-        let output_devices = std::iter::once(default)
-            .chain(devices.output.iter().map(|name| RpcVoiceDevice {
-                id: name.clone(),
-                name: name.clone(),
-            }))
-            .collect();
-        let mut settings = RpcVoiceSettings::empty();
-        settings.input = RpcVoiceIo {
-            device_id: devices
-                .input_selected
-                .unwrap_or_else(|| "default".to_string()),
-            volume: 100.0,
-            available_devices: input_devices,
-        };
-        settings.output = RpcVoiceIo {
-            device_id: devices
-                .output_selected
-                .unwrap_or_else(|| "default".to_string()),
-            volume: 100.0,
-            available_devices: output_devices,
-        };
-        settings.mute = self.inner.voice.is_muted();
-        settings.deaf = self.inner.voice.is_deafened();
-        settings
+        rpc_voice_settings(&self.inner.voice)
     }
 }
 

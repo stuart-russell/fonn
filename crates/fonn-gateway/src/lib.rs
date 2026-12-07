@@ -72,6 +72,7 @@ pub struct VoiceStateUpdatePayload {
     pub guild_id: String,
     pub user_id: String,
     pub channel_id: Option<String>,
+    pub previous_channel_id: Option<String>,
     pub session_id: Option<String>,
     pub self_mute: bool,
     pub self_deaf: bool,
@@ -102,6 +103,10 @@ pub enum GatewayEvent {
     VoiceServerUpdate(VoiceServerUpdatePayload),
     MembersReady(MembersReadyPayload),
     GuildFoldersUpdated(Vec<fonn_http::GuildFolder>),
+    ActivityJoin(Value),
+    ActivityJoinRequest(Value),
+    ActivitySpectate(Value),
+    ActivityInvite(Value),
     Notification(NotificationEvent),
 }
 
@@ -650,6 +655,26 @@ async fn run_connection(
                                     inner.sink.emit(GatewayEvent::VoiceServerUpdate(payload));
                                 }
                             }
+                            Some("ACTIVITY_JOIN") => {
+                                inner.sink.emit(GatewayEvent::ActivityJoin(
+                                    data.get("d").cloned().unwrap_or(Value::Null),
+                                ));
+                            }
+                            Some("ACTIVITY_JOIN_REQUEST") => {
+                                inner.sink.emit(GatewayEvent::ActivityJoinRequest(
+                                    data.get("d").cloned().unwrap_or(Value::Null),
+                                ));
+                            }
+                            Some("ACTIVITY_SPECTATE") => {
+                                inner.sink.emit(GatewayEvent::ActivitySpectate(
+                                    data.get("d").cloned().unwrap_or(Value::Null),
+                                ));
+                            }
+                            Some("ACTIVITY_INVITE") => {
+                                inner.sink.emit(GatewayEvent::ActivityInvite(
+                                    data.get("d").cloned().unwrap_or(Value::Null),
+                                ));
+                            }
                             Some("MESSAGE_UPDATE") => {
                                 handle_message_update(
                                     &inner,
@@ -1081,6 +1106,7 @@ fn parse_voice_state_update(data: &Value) -> Option<VoiceStateUpdatePayload> {
             .get("channel_id")
             .and_then(|v| v.as_str())
             .map(String::from),
+        previous_channel_id: None,
         session_id: data
             .get("session_id")
             .and_then(|v| v.as_str())
@@ -1105,10 +1131,17 @@ fn parse_voice_server_update(data: &Value) -> Option<VoiceServerUpdatePayload> {
 }
 
 fn handle_voice_state_update(inner: &GatewayInner, data: &Value) {
-    let Some(payload) = parse_voice_state_update(data) else {
+    let Some(mut payload) = parse_voice_state_update(data) else {
         return;
     };
     let state = &inner.state;
+    payload.previous_channel_id = state
+        .voice_channels
+        .read()
+        .unwrap()
+        .get(&payload.guild_id)
+        .and_then(|guild| guild.get(&payload.user_id))
+        .cloned();
     {
         let mut channels = state.voice_channels.write().unwrap();
         let guild = channels.entry(payload.guild_id.clone()).or_default();

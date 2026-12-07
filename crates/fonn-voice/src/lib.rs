@@ -55,6 +55,15 @@ pub struct VoiceDevices {
     pub output_selected: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub enum VoiceEvent {
+    Speaking {
+        user_id: Option<u64>,
+        ssrc: u32,
+        speaking: bool,
+    },
+}
+
 struct AudioStreamHandle {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -66,6 +75,7 @@ pub struct VoiceManager {
     muted: AtomicBool,
     deafened: Arc<AtomicBool>,
     mic_level: Arc<AtomicU32>,
+    events: tokio::sync::broadcast::Sender<VoiceEvent>,
     input_device: Mutex<Option<String>>,
     output_device: Mutex<Option<String>>,
     output_stream: Mutex<Option<AudioStreamHandle>>,
@@ -87,12 +97,19 @@ impl VoiceManager {
         let mut driver = Driver::new(config);
         let playback = Arc::new(Mutex::new(Playback::default()));
         let deafened = Arc::new(AtomicBool::new(false));
+        let (events, _) = tokio::sync::broadcast::channel(64);
         // Register once; songbird keeps global event handlers across reconnects.
         driver.add_global_event(
             Event::Core(CoreEvent::VoiceTick),
             VoiceTickHandler {
                 playback: Arc::clone(&playback),
                 deafened: Arc::clone(&deafened),
+            },
+        );
+        driver.add_global_event(
+            Event::Core(CoreEvent::SpeakingStateUpdate),
+            SpeakingHandler {
+                events: events.clone(),
             },
         );
         driver.add_global_event(Event::Track(TrackEvent::Error), TrackErrorLogger);
@@ -102,6 +119,7 @@ impl VoiceManager {
             muted: AtomicBool::new(false),
             deafened,
             mic_level: Arc::new(AtomicU32::new(0)),
+            events,
             input_device: Mutex::new(None),
             output_device: Mutex::new(None),
             output_stream: Mutex::new(None),
@@ -183,6 +201,10 @@ impl VoiceManager {
 
     pub fn connected(&self) -> Option<(u64, u64)> {
         *self.connected.lock().unwrap()
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<VoiceEvent> {
+        self.events.subscribe()
     }
 
     pub fn is_muted(&self) -> bool {
@@ -445,6 +467,24 @@ fn write_frame(frame: &mut [f32], left: f32, right: f32) {
 struct VoiceTickHandler {
     playback: Arc<Mutex<Playback>>,
     deafened: Arc<AtomicBool>,
+}
+
+struct SpeakingHandler {
+    events: tokio::sync::broadcast::Sender<VoiceEvent>,
+}
+
+#[async_trait]
+impl EventHandler for SpeakingHandler {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::SpeakingStateUpdate(speaking) = ctx {
+            let _ = self.events.send(VoiceEvent::Speaking {
+                user_id: speaking.user_id.map(|id| id.0),
+                ssrc: speaking.ssrc,
+                speaking: speaking.speaking.microphone(),
+            });
+        }
+        None
+    }
 }
 
 #[async_trait]
