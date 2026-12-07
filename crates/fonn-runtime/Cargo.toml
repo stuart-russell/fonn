@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+fonn-auth = { path = "../fonn-auth" }
 fonn-http = { path = "../fonn-http" }
 fonn-gateway = { path = "../fonn-gateway" }
 fonn-state = { path = "../fonn-state" }

@@ -5,12 +5,15 @@ use std::sync::{Arc, Mutex};
 use keyring::Entry;
 use tokio::sync::Mutex as AsyncMutex;
 
+use fonn_auth::{
+    login_with_password, poll_qr_login, start_qr_login, CaptchaSolution, LoginError,
+    QrLoginSession, QrPollResult, QrSessionStore, SessionInfo,
+};
 use fonn_gateway::{Gateway, GatewayEvent, GatewayState};
 use fonn_http::{
     clear_fingerprint, create_dm_channel, ensure_fingerprint, fetch_dm_channels, fetch_friends,
-    fetch_messages, fetch_user, login_with_password, poll_qr_login, send_message, start_qr_login,
-    CaptchaSolution, ChannelSummary, DmSummary, FriendSummary, HomeData, LoginError, Message,
-    Presence, QrLoginSession, QrPollResult, QrSessionStore, ServerSummary, SessionInfo,
+    fetch_messages, fetch_user, send_message, ChannelSummary, DmSummary, FriendSummary, HomeData,
+    Message, Presence, ServerSummary,
 };
 use fonn_store::Cache;
 

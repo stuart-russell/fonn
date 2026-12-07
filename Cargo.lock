@@ -749,7 +749,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "fonn"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "fonn-client",
  "fonn-protocol",
@@ -758,75 +758,10 @@ dependencies = [
 
 [[package]]
 name = "fonn-auth"
-version = "0.0.1"
-dependencies = [
- "fonn-http",
-]
-
-[[package]]
-name = "fonn-cli"
-version = "0.0.1"
-dependencies = [
- "clap",
- "fonn-client",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "fonn-client"
-version = "0.0.1"
-dependencies = [
- "fonn-protocol",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "fonn-core"
-version = "0.0.1"
-
-[[package]]
-name = "fonn-engine"
-version = "0.0.1"
-dependencies = [
- "clap",
- "fonn-http",
- "fonn-protocol",
- "fonn-runtime",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "fonn-example-rust"
-version = "0.0.1"
-dependencies = [
- "fonn-client",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "fonn-gateway"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "fonn-http",
- "fonn-state",
- "futures-util",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
-name = "fonn-http"
-version = "0.0.1"
-dependencies = [
- "base64 0.22.1",
  "futures-util",
  "rand 0.8.8",
  "reqwest",
@@ -841,12 +776,82 @@ dependencies = [
 ]
 
 [[package]]
+name = "fonn-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "fonn-client",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "fonn-client"
+version = "0.1.0"
+dependencies = [
+ "fonn-protocol",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "fonn-core"
+version = "0.1.0"
+
+[[package]]
+name = "fonn-engine"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "fonn-http",
+ "fonn-protocol",
+ "fonn-runtime",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "fonn-example-rust"
+version = "0.1.0"
+dependencies = [
+ "fonn-client",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "fonn-gateway"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "fonn-http",
+ "fonn-state",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "fonn-http"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "fonn-model"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "fonn-protocol"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -854,8 +859,9 @@ dependencies = [
 
 [[package]]
 name = "fonn-runtime"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
+ "fonn-auth",
  "fonn-gateway",
  "fonn-http",
  "fonn-state",
@@ -868,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-state"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "fonn-http",
  "serde",
@@ -876,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-store"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "fonn-http",
  "sqlx",
