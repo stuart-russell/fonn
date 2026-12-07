@@ -40,6 +40,133 @@ pub struct RpcApplication {
     pub icon: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcApplicationInfo {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub rpc_origins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcAuthentication {
+    pub access_token: String,
+    pub user: RpcUser,
+    pub scopes: Vec<String>,
+    pub expires: Option<String>,
+    pub application: RpcApplicationInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcGuild {
+    pub id: String,
+    pub name: String,
+    pub icon_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcChannel {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guild_id: Option<String>,
+    #[serde(default)]
+    pub position: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcVoiceDevice {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcVoiceIo {
+    pub device_id: String,
+    pub volume: f64,
+    pub available_devices: Vec<RpcVoiceDevice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcVoiceMode {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub auto_threshold: bool,
+    pub threshold: f64,
+    pub shortcut: Vec<Value>,
+    pub delay: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcVoiceSettings {
+    pub input: RpcVoiceIo,
+    pub output: RpcVoiceIo,
+    pub mode: RpcVoiceMode,
+    pub automatic_gain_control: bool,
+    pub echo_cancellation: bool,
+    pub noise_suppression: bool,
+    pub qos: bool,
+    pub silence_warning: bool,
+    pub deaf: bool,
+    pub mute: bool,
+}
+
+impl RpcVoiceSettings {
+    pub fn empty() -> Self {
+        Self {
+            input: RpcVoiceIo {
+                device_id: "default".to_string(),
+                volume: 100.0,
+                available_devices: Vec::new(),
+            },
+            output: RpcVoiceIo {
+                device_id: "default".to_string(),
+                volume: 100.0,
+                available_devices: Vec::new(),
+            },
+            mode: RpcVoiceMode {
+                kind: "VOICE_ACTIVITY".to_string(),
+                auto_threshold: true,
+                threshold: -50.0,
+                shortcut: Vec::new(),
+                delay: 0.0,
+            },
+            automatic_gain_control: false,
+            echo_cancellation: false,
+            noise_suppression: false,
+            qos: false,
+            silence_warning: false,
+            deaf: false,
+            mute: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RpcVoiceIoUpdate {
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub volume: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RpcVoiceSettingsUpdate {
+    #[serde(default)]
+    pub input: Option<RpcVoiceIoUpdate>,
+    #[serde(default)]
+    pub output: Option<RpcVoiceIoUpdate>,
+    #[serde(default)]
+    pub mute: Option<bool>,
+    #[serde(default)]
+    pub deaf: Option<bool>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RpcError {
     pub code: u32,
@@ -82,6 +209,68 @@ pub trait RpcHost: Send + Sync {
         application: RpcApplication,
         activity: Option<Value>,
     ) -> Result<Option<Value>, RpcError>;
+
+    /// Validate an OAuth2 access token and return its RPC authorization data.
+    async fn authenticate(
+        &self,
+        connection: u64,
+        access_token: &str,
+    ) -> Result<RpcAuthentication, RpcError> {
+        let _ = (connection, access_token);
+        Err(RpcError::new(4009, "authentication is not supported"))
+    }
+
+    async fn guilds(&self) -> Result<Vec<RpcGuild>, RpcError> {
+        Err(RpcError::new(4006, "not authenticated"))
+    }
+
+    async fn guild(&self, guild_id: &str) -> Result<RpcGuild, RpcError> {
+        let _ = guild_id;
+        Err(RpcError::new(4006, "not authenticated"))
+    }
+
+    async fn channels(&self, guild_id: &str) -> Result<Vec<RpcChannel>, RpcError> {
+        let _ = guild_id;
+        Err(RpcError::new(4006, "not authenticated"))
+    }
+
+    async fn channel(&self, channel_id: &str) -> Result<RpcChannel, RpcError> {
+        let _ = channel_id;
+        Err(RpcError::new(4006, "not authenticated"))
+    }
+
+    async fn voice_settings(&self) -> Result<RpcVoiceSettings, RpcError> {
+        Err(RpcError::new(4006, "not authenticated"))
+    }
+
+    async fn set_voice_settings(
+        &self,
+        settings: RpcVoiceSettingsUpdate,
+    ) -> Result<RpcVoiceSettings, RpcError> {
+        let _ = settings;
+        Err(RpcError::new(4006, "not authenticated"))
+    }
+
+    async fn selected_voice_channel(&self) -> Result<Option<RpcChannel>, RpcError> {
+        Err(RpcError::new(4006, "not authenticated"))
+    }
+
+    async fn select_voice_channel(
+        &self,
+        channel_id: Option<&str>,
+        force: bool,
+    ) -> Result<Option<RpcChannel>, RpcError> {
+        let _ = (channel_id, force);
+        Err(RpcError::new(4006, "not authenticated"))
+    }
+
+    async fn select_text_channel(
+        &self,
+        channel_id: Option<&str>,
+    ) -> Result<Option<RpcChannel>, RpcError> {
+        let _ = channel_id;
+        Err(RpcError::new(4006, "not authenticated"))
+    }
 
     /// Called once when a connection ends, after any activity is cleared.
     async fn connection_closed(&self, connection: u64);
@@ -367,6 +556,7 @@ where
     });
     write_json(stream, &ready).await?;
 
+    let mut scopes: Option<Vec<String>> = None;
     loop {
         let Some((opcode, payload)) = read_frame(stream).await? else {
             break;
@@ -379,7 +569,16 @@ where
                     send_error(stream, "", None, 4000, "invalid payload").await?;
                     continue;
                 };
-                handle_request(stream, host, connection, &application, &user, request).await?;
+                handle_request(
+                    stream,
+                    host,
+                    connection,
+                    &application,
+                    &user,
+                    &mut scopes,
+                    request,
+                )
+                .await?;
             }
             _ => {}
         }
@@ -393,12 +592,15 @@ async fn handle_request<S>(
     connection: u64,
     application: &RpcApplication,
     user: &RpcUser,
+    scopes: &mut Option<Vec<String>>,
     request: RpcRequest,
 ) -> std::io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
-    match request.cmd.as_str() {
+    let cmd = request.cmd.as_str();
+    let nonce = request.nonce.as_deref();
+    match cmd {
         "SET_ACTIVITY" => {
             let args = request.args.unwrap_or_else(|| json!({}));
             let pid = args.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -413,73 +615,319 @@ where
                 Ok(result) => {
                     write_json(
                         stream,
-                        &json!({
-                            "cmd": "SET_ACTIVITY",
-                            "data": result,
-                            "nonce": request.nonce,
-                        }),
+                        &json!({ "cmd": "SET_ACTIVITY", "data": result, "nonce": nonce }),
                     )
                     .await?;
                 }
                 Err(error) => {
-                    send_error(
-                        stream,
-                        "SET_ACTIVITY",
-                        request.nonce.as_deref(),
-                        error.code,
-                        &error.message,
-                    )
-                    .await?;
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
                 }
             }
         }
         "GET_USER" => {
             write_json(
                 stream,
-                &json!({
-                    "cmd": "GET_USER",
-                    "data": user,
-                    "nonce": request.nonce,
-                }),
+                &json!({ "cmd": "GET_USER", "data": user, "nonce": nonce }),
             )
             .await?;
         }
-        "AUTHORIZE"
-        | "AUTHENTICATE"
-        | "GET_GUILDS"
-        | "GET_GUILD"
-        | "GET_CHANNELS"
-        | "GET_CHANNEL"
-        | "GET_VOICE_SETTINGS"
-        | "SET_VOICE_SETTINGS"
-        | "SELECT_VOICE_CHANNEL"
-        | "GET_SELECTED_VOICE_CHANNEL"
-        | "SUBSCRIBE"
+        "AUTHENTICATE" => {
+            let args = request.args.unwrap_or_else(|| json!({}));
+            let Some(access_token) = args.get("access_token").and_then(Value::as_str) else {
+                send_error(stream, cmd, nonce, 4000, "access_token is required").await?;
+                return Ok(());
+            };
+            match host.authenticate(connection, access_token).await {
+                Ok(auth) if auth.application.id != application.id => {
+                    send_error(
+                        stream,
+                        cmd,
+                        nonce,
+                        4009,
+                        "token belongs to a different application",
+                    )
+                    .await?;
+                }
+                Ok(auth) => {
+                    *scopes = Some(auth.scopes.clone());
+                    write_json(
+                        stream,
+                        &json!({ "cmd": "AUTHENTICATE", "data": auth, "nonce": nonce }),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                }
+            }
+        }
+        "AUTHORIZE" => {
+            send_error(
+                stream,
+                cmd,
+                nonce,
+                5000,
+                "AUTHORIZE is not supported by this client; use AUTHENTICATE with an OAuth2 access token",
+            )
+            .await?;
+        }
+        "GET_GUILDS" => {
+            if !allowed(scopes, &["rpc"]) {
+                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                return Ok(());
+            }
+            match host.guilds().await {
+                Ok(guilds) => {
+                    write_json(
+                        stream,
+                        &json!({ "cmd": cmd, "data": { "guilds": guilds }, "nonce": nonce }),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                }
+            }
+        }
+        "GET_GUILD" => {
+            if !allowed(scopes, &["rpc"]) {
+                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                return Ok(());
+            }
+            let args = match parse_args::<GuildArgs>(request.args) {
+                Ok(args) => args,
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    return Ok(());
+                }
+            };
+            match host.guild(&args.guild_id).await {
+                Ok(guild) => {
+                    write_json(
+                        stream,
+                        &json!({ "cmd": cmd, "data": guild, "nonce": nonce }),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                }
+            }
+        }
+        "GET_CHANNELS" => {
+            if !allowed(scopes, &["rpc"]) {
+                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                return Ok(());
+            }
+            let args = match parse_args::<GuildArgs>(request.args) {
+                Ok(args) => args,
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    return Ok(());
+                }
+            };
+            match host.channels(&args.guild_id).await {
+                Ok(channels) => {
+                    write_json(
+                        stream,
+                        &json!({ "cmd": cmd, "data": { "channels": channels }, "nonce": nonce }),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                }
+            }
+        }
+        "GET_CHANNEL" => {
+            if !allowed(scopes, &["rpc", "guilds", "guilds.channels.read"]) {
+                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                return Ok(());
+            }
+            let args = match parse_args::<ChannelArgs>(request.args) {
+                Ok(args) => args,
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    return Ok(());
+                }
+            };
+            match host.channel(&args.channel_id).await {
+                Ok(channel) => {
+                    write_json(
+                        stream,
+                        &json!({ "cmd": cmd, "data": channel, "nonce": nonce }),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                }
+            }
+        }
+        "GET_VOICE_SETTINGS" => {
+            if !allowed(scopes, &["rpc", "rpc.voice.read"]) {
+                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                return Ok(());
+            }
+            match host.voice_settings().await {
+                Ok(settings) => {
+                    write_json(
+                        stream,
+                        &json!({ "cmd": cmd, "data": settings, "nonce": nonce }),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                }
+            }
+        }
+        "SET_VOICE_SETTINGS" => {
+            if !allowed(scopes, &["rpc", "rpc.voice.write"]) {
+                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                return Ok(());
+            }
+            let update = match parse_args::<RpcVoiceSettingsUpdate>(request.args) {
+                Ok(update) => update,
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    return Ok(());
+                }
+            };
+            match host.set_voice_settings(update).await {
+                Ok(settings) => {
+                    write_json(
+                        stream,
+                        &json!({ "cmd": cmd, "data": settings, "nonce": nonce }),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                }
+            }
+        }
+        "GET_SELECTED_VOICE_CHANNEL" => {
+            if !allowed(scopes, &["rpc", "rpc.voice.read"]) {
+                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                return Ok(());
+            }
+            match host.selected_voice_channel().await {
+                Ok(channel) => {
+                    write_json(
+                        stream,
+                        &json!({ "cmd": cmd, "data": channel, "nonce": nonce }),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                }
+            }
+        }
+        "SELECT_VOICE_CHANNEL" => {
+            if !allowed(scopes, &["rpc", "rpc.voice.write"]) {
+                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                return Ok(());
+            }
+            let args = match parse_args::<SelectVoiceArgs>(request.args) {
+                Ok(args) => args,
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    return Ok(());
+                }
+            };
+            match host
+                .select_voice_channel(args.channel_id.as_deref(), args.force)
+                .await
+            {
+                Ok(channel) => {
+                    write_json(
+                        stream,
+                        &json!({ "cmd": cmd, "data": channel, "nonce": nonce }),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                }
+            }
+        }
+        "SELECT_TEXT_CHANNEL" => {
+            if !allowed(scopes, &["rpc"]) {
+                send_error(stream, cmd, nonce, 4006, "not authorized").await?;
+                return Ok(());
+            }
+            let args = match parse_args::<SelectTextArgs>(request.args) {
+                Ok(args) => args,
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                    return Ok(());
+                }
+            };
+            match host.select_text_channel(args.channel_id.as_deref()).await {
+                Ok(channel) => {
+                    write_json(
+                        stream,
+                        &json!({ "cmd": cmd, "data": channel, "nonce": nonce }),
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    send_error(stream, cmd, nonce, error.code, &error.message).await?;
+                }
+            }
+        }
+        "SUBSCRIBE"
         | "UNSUBSCRIBE"
         | "SET_USER_VOICE_SETTINGS"
         | "SEND_ACTIVITY_JOIN_INVITE"
         | "CLOSE_ACTIVITY_REQUEST" => {
-            send_error(
-                stream,
-                &request.cmd,
-                request.nonce.as_deref(),
-                4006,
-                "not authenticated",
-            )
-            .await?;
+            send_error(stream, cmd, nonce, 4006, "not supported by this client").await?;
         }
         _ => {
-            send_error(
-                stream,
-                &request.cmd,
-                request.nonce.as_deref(),
-                4002,
-                "invalid command",
-            )
-            .await?;
+            send_error(stream, cmd, nonce, 4002, "invalid command").await?;
         }
     }
     Ok(())
+}
+
+fn allowed(scopes: &Option<Vec<String>>, required: &[&str]) -> bool {
+    let Some(scopes) = scopes else {
+        return false;
+    };
+    scopes
+        .iter()
+        .any(|scope| scope == "rpc" || required.contains(&scope.as_str()))
+}
+
+fn parse_args<T: serde::de::DeserializeOwned>(args: Option<Value>) -> Result<T, RpcError> {
+    serde_json::from_value(args.unwrap_or_else(|| json!({})))
+        .map_err(|_| RpcError::new(4000, "invalid payload"))
+}
+
+#[derive(Debug, Deserialize)]
+struct GuildArgs {
+    guild_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChannelArgs {
+    channel_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectVoiceArgs {
+    #[serde(default)]
+    channel_id: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectTextArgs {
+    #[serde(default)]
+    channel_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -629,6 +1077,99 @@ mod tests {
             Ok(activity)
         }
 
+        async fn authenticate(
+            &self,
+            _connection: u64,
+            access_token: &str,
+        ) -> Result<RpcAuthentication, RpcError> {
+            match access_token {
+                "good" | "narrow" => Ok(RpcAuthentication {
+                    access_token: access_token.to_string(),
+                    user: self.user.clone().unwrap(),
+                    scopes: if access_token == "good" {
+                        vec!["rpc".to_string(), "rpc.voice.write".to_string()]
+                    } else {
+                        vec!["identify".to_string()]
+                    },
+                    expires: None,
+                    application: RpcApplicationInfo {
+                        id: "123".to_string(),
+                        name: "Test App".to_string(),
+                        icon: None,
+                        description: None,
+                        rpc_origins: Vec::new(),
+                    },
+                }),
+                _ => Err(RpcError::new(4009, "invalid token")),
+            }
+        }
+
+        async fn guilds(&self) -> Result<Vec<RpcGuild>, RpcError> {
+            Ok(vec![RpcGuild {
+                id: "g1".to_string(),
+                name: "Guild".to_string(),
+                icon_url: None,
+            }])
+        }
+
+        async fn channels(&self, guild_id: &str) -> Result<Vec<RpcChannel>, RpcError> {
+            Ok(vec![RpcChannel {
+                id: "c1".to_string(),
+                name: "Voice".to_string(),
+                kind: 2,
+                guild_id: Some(guild_id.to_string()),
+                position: 0,
+            }])
+        }
+
+        async fn channel(&self, channel_id: &str) -> Result<RpcChannel, RpcError> {
+            Ok(RpcChannel {
+                id: channel_id.to_string(),
+                name: "Voice".to_string(),
+                kind: 2,
+                guild_id: Some("g1".to_string()),
+                position: 0,
+            })
+        }
+
+        async fn voice_settings(&self) -> Result<RpcVoiceSettings, RpcError> {
+            Ok(RpcVoiceSettings::empty())
+        }
+
+        async fn set_voice_settings(
+            &self,
+            _settings: RpcVoiceSettingsUpdate,
+        ) -> Result<RpcVoiceSettings, RpcError> {
+            Ok(RpcVoiceSettings::empty())
+        }
+
+        async fn select_voice_channel(
+            &self,
+            channel_id: Option<&str>,
+            _force: bool,
+        ) -> Result<Option<RpcChannel>, RpcError> {
+            Ok(channel_id.map(|channel_id| RpcChannel {
+                id: channel_id.to_string(),
+                name: "Voice".to_string(),
+                kind: 2,
+                guild_id: Some("g1".to_string()),
+                position: 0,
+            }))
+        }
+
+        async fn select_text_channel(
+            &self,
+            channel_id: Option<&str>,
+        ) -> Result<Option<RpcChannel>, RpcError> {
+            Ok(channel_id.map(|channel_id| RpcChannel {
+                id: channel_id.to_string(),
+                name: "Text".to_string(),
+                kind: 0,
+                guild_id: Some("g1".to_string()),
+                position: 0,
+            }))
+        }
+
         async fn connection_closed(&self, connection: u64) {
             self.closed.lock().unwrap().push(connection);
         }
@@ -731,6 +1272,145 @@ mod tests {
         let response: Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!(response["evt"], "ERROR");
         assert_eq!(response["data"]["code"], 4006);
+
+        write_frame(&mut client, OP_CLOSE, b"{}").await.unwrap();
+        drop(client);
+        task.await.unwrap();
+    }
+
+    async fn send_request<S>(stream: &mut S, request: Value) -> Value
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        write_json(stream, &request).await.unwrap();
+        let (opcode, payload) = read_frame(stream).await.unwrap().unwrap();
+        assert_eq!(opcode, OP_FRAME);
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    #[tokio::test]
+    async fn authenticated_command_flow() {
+        let host = Arc::new(MockHost::logged_in());
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move { handle_connection(server, host, 13).await }
+        });
+
+        handshake(&mut client).await;
+        let auth = send_request(
+            &mut client,
+            json!({ "cmd": "AUTHENTICATE", "nonce": "a", "args": { "access_token": "good" } }),
+        )
+        .await;
+        assert_eq!(auth["cmd"], "AUTHENTICATE");
+        assert!(auth["data"]["scopes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("rpc")));
+
+        let guilds = send_request(&mut client, json!({ "cmd": "GET_GUILDS", "nonce": "g" })).await;
+        assert_eq!(guilds["data"]["guilds"][0]["id"], "g1");
+
+        let channels = send_request(
+            &mut client,
+            json!({ "cmd": "GET_CHANNELS", "nonce": "c", "args": { "guild_id": "g1" } }),
+        )
+        .await;
+        assert_eq!(channels["data"]["channels"][0]["id"], "c1");
+
+        let settings = send_request(
+            &mut client,
+            json!({ "cmd": "GET_VOICE_SETTINGS", "nonce": "v" }),
+        )
+        .await;
+        assert_eq!(settings["data"]["mute"], false);
+
+        let updated = send_request(
+            &mut client,
+            json!({
+                "cmd": "SET_VOICE_SETTINGS",
+                "nonce": "s",
+                "args": { "mute": true, "input": { "device_id": "default" } }
+            }),
+        )
+        .await;
+        assert_eq!(updated["cmd"], "SET_VOICE_SETTINGS");
+
+        let selected = send_request(
+            &mut client,
+            json!({
+                "cmd": "SELECT_VOICE_CHANNEL",
+                "nonce": "j",
+                "args": { "channel_id": "c1" }
+            }),
+        )
+        .await;
+        assert_eq!(selected["data"]["id"], "c1");
+
+        let text = send_request(
+            &mut client,
+            json!({
+                "cmd": "SELECT_TEXT_CHANNEL",
+                "nonce": "t",
+                "args": { "channel_id": "c1" }
+            }),
+        )
+        .await;
+        assert_eq!(text["data"]["id"], "c1");
+
+        let subscribe = send_request(
+            &mut client,
+            json!({ "cmd": "SUBSCRIBE", "nonce": "sub", "evt": "VOICE_CHANNEL_SELECT" }),
+        )
+        .await;
+        assert_eq!(subscribe["evt"], "ERROR");
+        assert_eq!(subscribe["data"]["code"], 4006);
+
+        write_frame(&mut client, OP_CLOSE, b"{}").await.unwrap();
+        drop(client);
+        task.await.unwrap();
+        assert_eq!(host.closed.lock().unwrap().as_slice(), &[13]);
+    }
+
+    #[tokio::test]
+    async fn authentication_errors_and_scope_checks() {
+        let host = Arc::new(MockHost::logged_in());
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move { handle_connection(server, host, 15).await }
+        });
+
+        handshake(&mut client).await;
+        let authorize =
+            send_request(&mut client, json!({ "cmd": "AUTHORIZE", "nonce": "a" })).await;
+        assert_eq!(authorize["evt"], "ERROR");
+        assert_eq!(authorize["data"]["code"], 5000);
+
+        let invalid = send_request(
+            &mut client,
+            json!({
+                "cmd": "AUTHENTICATE",
+                "nonce": "b",
+                "args": { "access_token": "bad" }
+            }),
+        )
+        .await;
+        assert_eq!(invalid["data"]["code"], 4009);
+
+        let narrow = send_request(
+            &mut client,
+            json!({
+                "cmd": "AUTHENTICATE",
+                "nonce": "c",
+                "args": { "access_token": "narrow" }
+            }),
+        )
+        .await;
+        assert_eq!(narrow["cmd"], "AUTHENTICATE");
+        let denied = send_request(&mut client, json!({ "cmd": "GET_GUILDS", "nonce": "d" })).await;
+        assert_eq!(denied["data"]["code"], 4006);
 
         write_frame(&mut client, OP_CLOSE, b"{}").await.unwrap();
         drop(client);

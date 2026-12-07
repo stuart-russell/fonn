@@ -324,6 +324,59 @@ pub async fn fetch_user(token: &str) -> Result<CurrentUser, LoginError> {
     fetch_current_user(&client, token).await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthUser {
+    pub id: String,
+    pub username: String,
+    #[serde(default)]
+    pub global_name: Option<String>,
+    #[serde(default)]
+    pub discriminator: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthInfo {
+    pub application: serde_json::Value,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub expires: Option<String>,
+    #[serde(default)]
+    pub user: Option<OAuthUser>,
+}
+
+/// Validate an OAuth2 bearer token and return its authorization information.
+pub async fn fetch_oauth_info(access_token: &str) -> Result<OAuthInfo, LoginError> {
+    let client = http_client()?;
+    let resp = client
+        .get(format!("{DISCORD_API}/oauth2/@me"))
+        .header("Authorization", format!("Bearer {access_token}"))
+        .send()
+        .await
+        .map_err(|_| LoginError::Network)?;
+    if !resp.status().is_success() {
+        return Err(http_error(resp.status().as_u16()));
+    }
+    resp.json().await.map_err(|_| LoginError::Network)
+}
+
+/// Return the user associated with an OAuth2 bearer token.
+pub async fn fetch_oauth_user(access_token: &str) -> Result<OAuthUser, LoginError> {
+    let client = http_client()?;
+    let resp = client
+        .get(format!("{DISCORD_API}/users/@me"))
+        .header("Authorization", format!("Bearer {access_token}"))
+        .send()
+        .await
+        .map_err(|_| LoginError::Network)?;
+    if !resp.status().is_success() {
+        return Err(http_error(resp.status().as_u16()));
+    }
+    resp.json().await.map_err(|_| LoginError::Network)
+}
+
 /// Resolve a Discord application for RPC presence. This endpoint is public and
 /// only exposes the application's public RPC metadata.
 pub async fn fetch_rpc_application(
@@ -2287,6 +2340,26 @@ pub async fn get_guild_audit_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_info_parses_authorization_information() {
+        let value = serde_json::json!({
+            "application": { "id": "app", "name": "Test App" },
+            "scopes": ["rpc", "identify"],
+            "expires": "2030-01-01T00:00:00.000000+00:00",
+            "user": {
+                "id": "42",
+                "username": "tester",
+                "discriminator": "0",
+                "global_name": "Tester",
+                "avatar": null
+            }
+        });
+        let info: OAuthInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(info.scopes, vec!["rpc", "identify"]);
+        assert_eq!(info.application["id"], "app");
+        assert_eq!(info.user.unwrap().id, "42");
+    }
 
     #[tokio::test]
     async fn rest_request_rejects_non_relative_paths() {

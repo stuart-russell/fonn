@@ -82,6 +82,6 @@ See `docs/protocol.md`.
 Extracted from Chord. The engine currently supports auth/session, gateway
 events, home/channels/messages, friends, DMs, presence, voice join/leave with
 microphone capture, received-audio playback, mute/deafen, a live mic level and
-hot-swappable audio devices, local Rich Presence RPC, and the full admin surface
-through the `rest.request` escape hatch. Rust, Python and C clients are
+hot-swappable audio devices, local Rich Presence and authorized RPC commands,
+and the full admin surface through the `rest.request` escape hatch. Rust, Python and C clients are
 included. Video and screen share follow in later milestones.

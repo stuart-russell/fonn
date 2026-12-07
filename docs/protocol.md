@@ -67,6 +67,26 @@ The local Rich Presence RPC listener is controlled with `rpc.set_enabled`;
 owns. Games connect to that path directly and never talk to the engine
 protocol. `rpc.activity` is the activity currently published from RPC.
 
+### Local RPC commands
+
+In addition to `SET_ACTIVITY` and `GET_USER`, the local RPC listener supports
+authorized commands after an app sends `AUTHENTICATE` with an OAuth2 access
+token for the signed-in user:
+
+- `GET_GUILDS`, `GET_GUILD`, `GET_CHANNELS`, `GET_CHANNEL`
+- `GET_VOICE_SETTINGS`, `SET_VOICE_SETTINGS`
+- `GET_SELECTED_VOICE_CHANNEL`, `SELECT_VOICE_CHANNEL`, `SELECT_TEXT_CHANNEL`
+
+`AUTHENTICATE` validates the token with `/oauth2/@me` and `/users/@me`, rejects
+tokens for another user or application, and records the granted scopes for that
+connection. `rpc` grants every implemented command; narrower scopes include
+`guilds`, `guilds.channels.read`, `rpc.voice.read`, and `rpc.voice.write`.
+`AUTHORIZE` is not implemented because it requires Discord's internal consent
+flow; apps receive a `5000` error telling them to use `AUTHENTICATE`.
+Subscriptions, join/spectate, and message reads remain unsupported. Errors use
+the RPC error event with codes `4000`, `4002`, `4003`, `4005`, `4006`, `4009`,
+`5000`, and `5003` (force required).
+
 `rest.request` is the escape hatch for the admin surface (roles, bans, invites,
 server settings, audit log, etc.). `path` must be a relative Discord API path
 such as `/guilds/123/roles`; absolute URLs are rejected so a frontend can never

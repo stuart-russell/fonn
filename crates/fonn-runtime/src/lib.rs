@@ -15,12 +15,18 @@ use fonn_auth::{
 use fonn_gateway::{Gateway, GatewayEvent, GatewayState};
 use fonn_http::{
     clear_fingerprint, create_dm_channel, ensure_fingerprint, fetch_dm_channels, fetch_friends,
-    fetch_messages, fetch_rpc_application, fetch_user, send_message,
+    fetch_messages, fetch_oauth_info, fetch_oauth_user, fetch_rpc_application, fetch_user,
+    send_message,
 };
 use fonn_model::{
-    ChannelSummary, DmSummary, FriendSummary, HomeData, Message, Presence, ServerSummary,
+    ChannelKind, ChannelSummary, DmSummary, FriendSummary, HomeData, Message, Presence,
+    ServerSummary,
 };
-use fonn_rpc::{RpcApplication, RpcError, RpcHandle, RpcHost, RpcServer, RpcUser};
+use fonn_rpc::{
+    RpcApplication, RpcApplicationInfo, RpcAuthentication, RpcChannel, RpcError, RpcGuild,
+    RpcHandle, RpcHost, RpcServer, RpcUser, RpcVoiceDevice, RpcVoiceIo, RpcVoiceSettings,
+    RpcVoiceSettingsUpdate,
+};
 use fonn_store::Cache;
 pub use fonn_voice::VoiceDevices;
 use fonn_voice::{VoiceConnectionInfo, VoiceManager};
@@ -189,6 +195,7 @@ struct RuntimeInner {
     rpc_activities: Mutex<RpcActivities>,
     rpc_apps: Mutex<HashMap<String, RpcApplication>>,
     rpc_user: Mutex<Option<RpcUser>>,
+    rpc_channels: Mutex<HashMap<String, (String, ChannelSummary)>>,
 }
 
 /// A single-account Discord session plus the state and gateway it owns.
@@ -242,6 +249,7 @@ impl Runtime {
                 rpc_activities: Mutex::new(RpcActivities::default()),
                 rpc_apps: Mutex::new(HashMap::new()),
                 rpc_user: Mutex::new(None),
+                rpc_channels: Mutex::new(HashMap::new()),
             }),
         };
         runtime.start_rpc().await;
@@ -337,6 +345,7 @@ impl Runtime {
         clear_fingerprint();
         self.inner.cache.clear().await;
         *self.inner.rpc_user.lock().unwrap() = None;
+        self.inner.rpc_channels.lock().unwrap().clear();
         *self.inner.rpc_activities.lock().unwrap() = RpcActivities::default();
         self.publish_rpc_activity(None).await;
         if let Some(gateway) = self.inner.gateway.lock().await.take() {
@@ -967,6 +976,107 @@ struct RuntimeRpcHost {
     inner: Arc<RuntimeInner>,
 }
 
+impl RuntimeRpcHost {
+    fn runtime(&self) -> Runtime {
+        Runtime {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    async fn find_channel(&self, channel_id: &str) -> Result<(String, ChannelSummary), RpcError> {
+        if let Some(found) = self
+            .inner
+            .rpc_channels
+            .lock()
+            .unwrap()
+            .get(channel_id)
+            .cloned()
+        {
+            return Ok(found);
+        }
+        let runtime = self.runtime();
+        let home = runtime
+            .home()
+            .await
+            .map_err(|error| RpcError::new(1000, error.to_string()))?;
+        for server in home.servers {
+            let channels = runtime
+                .channels(&server.id)
+                .await
+                .map_err(|error| RpcError::new(4003, error.to_string()))?;
+            for channel in channels {
+                let found = (server.id.clone(), channel.clone());
+                self.inner
+                    .rpc_channels
+                    .lock()
+                    .unwrap()
+                    .insert(channel.id.clone(), found.clone());
+                if channel.id == channel_id {
+                    return Ok(found);
+                }
+            }
+        }
+        Err(RpcError::new(4005, "unknown channel"))
+    }
+
+    fn voice_settings_now(&self) -> RpcVoiceSettings {
+        let devices = self.inner.voice.devices();
+        let default = RpcVoiceDevice {
+            id: "default".to_string(),
+            name: "Default".to_string(),
+        };
+        let input_devices = std::iter::once(default.clone())
+            .chain(devices.input.iter().map(|name| RpcVoiceDevice {
+                id: name.clone(),
+                name: name.clone(),
+            }))
+            .collect();
+        let output_devices = std::iter::once(default)
+            .chain(devices.output.iter().map(|name| RpcVoiceDevice {
+                id: name.clone(),
+                name: name.clone(),
+            }))
+            .collect();
+        let mut settings = RpcVoiceSettings::empty();
+        settings.input = RpcVoiceIo {
+            device_id: devices
+                .input_selected
+                .unwrap_or_else(|| "default".to_string()),
+            volume: 100.0,
+            available_devices: input_devices,
+        };
+        settings.output = RpcVoiceIo {
+            device_id: devices
+                .output_selected
+                .unwrap_or_else(|| "default".to_string()),
+            volume: 100.0,
+            available_devices: output_devices,
+        };
+        settings.mute = self.inner.voice.is_muted();
+        settings.deaf = self.inner.voice.is_deafened();
+        settings
+    }
+}
+
+fn rpc_channel_kind(kind: ChannelKind) -> u32 {
+    match kind {
+        ChannelKind::Text => 0,
+        ChannelKind::Voice => 2,
+        ChannelKind::Category => 4,
+        ChannelKind::Other => 0,
+    }
+}
+
+fn rpc_channel(summary: ChannelSummary, guild_id: &str) -> RpcChannel {
+    RpcChannel {
+        id: summary.id,
+        name: summary.name,
+        kind: rpc_channel_kind(summary.kind),
+        guild_id: Some(guild_id.to_string()),
+        position: summary.position,
+    }
+}
+
 #[async_trait]
 impl RpcHost for RuntimeRpcHost {
     async fn ready_user(&self) -> Option<RpcUser> {
@@ -1029,6 +1139,256 @@ impl RpcHost for RuntimeRpcHost {
             .unwrap()
             .insert(client_id.to_string(), application.clone());
         application
+    }
+
+    async fn authenticate(
+        &self,
+        _connection: u64,
+        access_token: &str,
+    ) -> Result<RpcAuthentication, RpcError> {
+        let info = fetch_oauth_info(access_token)
+            .await
+            .map_err(|error| RpcError::new(4009, error.to_string()))?;
+        let oauth_user = match info.user {
+            Some(user) => user,
+            None => fetch_oauth_user(access_token)
+                .await
+                .map_err(|error| RpcError::new(4009, error.to_string()))?,
+        };
+        let session_user = self
+            .ready_user()
+            .await
+            .ok_or_else(|| RpcError::new(4009, "not logged in"))?;
+        if oauth_user.id != session_user.id {
+            return Err(RpcError::new(4009, "token belongs to a different user"));
+        }
+        let application_value = &info.application;
+        let application = RpcApplicationInfo {
+            id: application_value
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            name: application_value
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown application")
+                .to_string(),
+            icon: application_value
+                .get("icon")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            description: application_value
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            rpc_origins: application_value
+                .get("rpc_origins")
+                .and_then(Value::as_array)
+                .map(|origins| {
+                    origins
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        if application.id.is_empty() {
+            return Err(RpcError::new(5000, "invalid application authorization"));
+        }
+        let scopes = info.scopes;
+        Ok(RpcAuthentication {
+            access_token: access_token.to_string(),
+            user: RpcUser {
+                id: oauth_user.id,
+                username: oauth_user.username,
+                discriminator: oauth_user.discriminator.unwrap_or_else(|| "0".to_string()),
+                global_name: oauth_user.global_name,
+                avatar: oauth_user.avatar,
+                bot: false,
+            },
+            scopes,
+            expires: info.expires,
+            application,
+        })
+    }
+
+    async fn guilds(&self) -> Result<Vec<RpcGuild>, RpcError> {
+        let runtime = self.runtime();
+        let home = runtime
+            .home()
+            .await
+            .map_err(|error| RpcError::new(1000, error.to_string()))?;
+        Ok(home
+            .servers
+            .into_iter()
+            .map(|server| RpcGuild {
+                id: server.id,
+                name: server.name,
+                icon_url: server.icon_url,
+            })
+            .collect())
+    }
+
+    async fn guild(&self, guild_id: &str) -> Result<RpcGuild, RpcError> {
+        self.guilds()
+            .await?
+            .into_iter()
+            .find(|guild| guild.id == guild_id)
+            .ok_or_else(|| RpcError::new(4003, "unknown guild"))
+    }
+
+    async fn channels(&self, guild_id: &str) -> Result<Vec<RpcChannel>, RpcError> {
+        let runtime = self.runtime();
+        let channels = runtime
+            .channels(guild_id)
+            .await
+            .map_err(|error| RpcError::new(4003, error.to_string()))?;
+        let mut result = Vec::with_capacity(channels.len());
+        for channel in channels {
+            let object = rpc_channel(channel.clone(), guild_id);
+            self.inner
+                .rpc_channels
+                .lock()
+                .unwrap()
+                .insert(channel.id.clone(), (guild_id.to_string(), channel));
+            result.push(object);
+        }
+        Ok(result)
+    }
+
+    async fn channel(&self, channel_id: &str) -> Result<RpcChannel, RpcError> {
+        self.find_channel(channel_id)
+            .await
+            .map(|(guild, channel)| rpc_channel(channel, &guild))
+    }
+
+    async fn voice_settings(&self) -> Result<RpcVoiceSettings, RpcError> {
+        Ok(self.voice_settings_now())
+    }
+
+    async fn set_voice_settings(
+        &self,
+        settings: RpcVoiceSettingsUpdate,
+    ) -> Result<RpcVoiceSettings, RpcError> {
+        let runtime = self.runtime();
+        if let Some(mute) = settings.mute {
+            runtime
+                .set_voice_mute(mute)
+                .await
+                .map_err(|error| RpcError::new(1000, error))?;
+        }
+        if let Some(deaf) = settings.deaf {
+            runtime
+                .set_voice_deafen(deaf)
+                .await
+                .map_err(|error| RpcError::new(1000, error))?;
+        }
+        if let Some(device) = settings.input.and_then(|input| input.device_id) {
+            let device = if device == "default" {
+                None
+            } else {
+                Some(device)
+            };
+            runtime
+                .set_voice_input_device(device)
+                .await
+                .map_err(|error| RpcError::new(1000, error))?;
+        }
+        if let Some(device) = settings.output.and_then(|output| output.device_id) {
+            let device = if device == "default" {
+                None
+            } else {
+                Some(device)
+            };
+            runtime
+                .set_voice_output_device(device)
+                .await
+                .map_err(|error| RpcError::new(1000, error))?;
+        }
+        Ok(self.voice_settings_now())
+    }
+
+    async fn selected_voice_channel(&self) -> Result<Option<RpcChannel>, RpcError> {
+        let (guild, channel) = {
+            let state = self.inner.voice_state.lock().unwrap();
+            (state.guild_id.clone(), state.channel_id.clone())
+        };
+        let (Some(guild), Some(channel_id)) = (guild, channel) else {
+            return Ok(None);
+        };
+        Ok(self
+            .channels(&guild)
+            .await?
+            .into_iter()
+            .find(|channel| channel.id == channel_id))
+    }
+
+    async fn select_voice_channel(
+        &self,
+        channel_id: Option<&str>,
+        force: bool,
+    ) -> Result<Option<RpcChannel>, RpcError> {
+        let runtime = self.runtime();
+        match channel_id {
+            Some(channel_id) => {
+                let (guild, summary) = self.find_channel(channel_id).await?;
+                if summary.kind != ChannelKind::Voice {
+                    return Err(RpcError::new(4005, "channel is not a voice channel"));
+                }
+                {
+                    let state = self.inner.voice_state.lock().unwrap();
+                    if let Some(active) = &state.channel_id {
+                        if active != channel_id && !force {
+                            return Err(RpcError::new(
+                                5003,
+                                "force is required to move voice channels",
+                            ));
+                        }
+                    }
+                }
+                runtime
+                    .join_voice(&guild, channel_id)
+                    .await
+                    .map_err(|error| RpcError::new(1000, error))?;
+                Ok(Some(rpc_channel(summary, &guild)))
+            }
+            None => {
+                let guild = self.inner.voice_state.lock().unwrap().guild_id.clone();
+                if let Some(guild) = guild {
+                    runtime
+                        .leave_voice(&guild)
+                        .await
+                        .map_err(|error| RpcError::new(1000, error))?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    async fn select_text_channel(
+        &self,
+        channel_id: Option<&str>,
+    ) -> Result<Option<RpcChannel>, RpcError> {
+        let runtime = self.runtime();
+        match channel_id {
+            Some(channel_id) => {
+                let (guild, summary) = self.find_channel(channel_id).await?;
+                runtime
+                    .set_channel(Some(channel_id.to_string()), Some(guild.clone()))
+                    .await
+                    .map_err(|error| RpcError::new(1000, error))?;
+                Ok(Some(rpc_channel(summary, &guild)))
+            }
+            None => {
+                runtime
+                    .set_channel(None, None)
+                    .await
+                    .map_err(|error| RpcError::new(1000, error))?;
+                Ok(None)
+            }
+        }
     }
 
     async fn set_activity(
