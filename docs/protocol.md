@@ -35,7 +35,17 @@ If the engine was started with `--token`, the same token must be supplied in
 | `dm.list` | — | `DmSummary[]` |
 | `dm.create` | `recipient_id` | `DmSummary` |
 | `status.set` | `status` (`online`, `idle`, `dnd`, `offline`, `invisible`) | `{"ok":true}` |
+| `rest.request` | `method`, `path`, optional `body` | raw JSON result |
 | `subscribe` | `topics` | `{"subscribed":true}` (events are broadcast to every connection) |
+
+`rest.request` is the escape hatch for the admin surface (roles, bans, invites,
+server settings, audit log, etc.). `path` must be a relative Discord API path
+such as `/guilds/123/roles`; absolute URLs are rejected so a frontend can never
+redirect the user's token to another host. Example:
+
+```json
+{"id":10,"method":"rest.request","params":{"method":"GET","path":"/guilds/123/roles"}}
+```
 
 Errors use a stable shape:
 

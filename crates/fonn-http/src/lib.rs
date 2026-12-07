@@ -266,7 +266,7 @@ fn http_error(status: u16) -> LoginError {
     }
 }
 
-fn discord_error(status: u16, body: &serde_json::Value, fallback: &str) -> LoginError {
+pub fn discord_error(status: u16, body: &serde_json::Value, fallback: &str) -> LoginError {
     if status == 401 {
         return http_error(status);
     }
@@ -1315,6 +1315,55 @@ pub fn http_client() -> Result<reqwest::Client, LoginError> {
     build_http_client().map_err(|_| LoginError::Network)
 }
 
+/// Escape hatch for REST endpoints that do not have a typed wrapper yet.
+///
+/// `path` must be a relative Discord API path starting with `/`, for example
+/// `/guilds/123/roles`. Absolute URLs are rejected so a frontend can never
+/// redirect the user's token to another host.
+pub async fn rest_request(
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, LoginError> {
+    if !path.starts_with('/') || path.contains("://") || path.len() < 2 {
+        return Err(LoginError::Other(
+            "rest.request path must be a relative Discord API path starting with /".into(),
+        ));
+    }
+
+    let method = method.to_ascii_uppercase();
+    let client = http_client()?;
+    let url = format!("{DISCORD_API}{path}");
+    let request = match method.as_str() {
+        "GET" => client.get(&url),
+        "POST" => client.post(&url),
+        "PUT" => client.put(&url),
+        "PATCH" => client.patch(&url),
+        "DELETE" => client.delete(&url),
+        _ => {
+            return Err(LoginError::Other(format!(
+                "unsupported HTTP method: {method}"
+            )))
+        }
+    };
+    let request = request.header("Authorization", token);
+    let request = if method == "GET" {
+        request
+    } else if let Some(body) = body {
+        request.json(&body)
+    } else {
+        request
+    };
+    let response = request.send().await.map_err(|_| LoginError::Network)?;
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+    if !status.is_success() {
+        return Err(discord_error(status.as_u16(), &body, ""));
+    }
+    Ok(body)
+}
+
 pub fn error_message(status: u16, body: &serde_json::Value) -> String {
     if status == 429 {
         let retry = body.get("retry_after").and_then(|r| r.as_f64());
@@ -2217,6 +2266,27 @@ pub async fn get_guild_audit_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rest_request_rejects_non_relative_paths() {
+        let error = rest_request("token", "GET", "https://evil.example", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, LoginError::Other(message) if message.contains("relative")));
+
+        let error = rest_request("token", "GET", "guilds/1", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, LoginError::Other(message) if message.contains("relative")));
+    }
+
+    #[tokio::test]
+    async fn rest_request_rejects_unknown_methods() {
+        let error = rest_request("token", "TRACE", "/users/@me", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, LoginError::Other(message) if message.contains("unsupported")));
+    }
 
     #[test]
     fn captcha_detected_by_code_or_key() {

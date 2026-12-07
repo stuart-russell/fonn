@@ -363,6 +363,22 @@ async fn handle_request(
                 Err(error) => Err(error),
             }
         }
+        "rest.request" => {
+            #[derive(Deserialize)]
+            struct RestParams {
+                method: String,
+                path: String,
+                #[serde(default)]
+                body: Option<Value>,
+            }
+            match parse::<RestParams>(params) {
+                Ok(rest) => runtime
+                    .rest_request(&rest.method, &rest.path, rest.body)
+                    .await
+                    .map_err(auth_error),
+                Err(error) => Err(error),
+            }
+        }
         "subscribe" => Ok(json!({
             "subscribed": true,
             "topics": params.get("topics").cloned().unwrap_or_else(|| json!([]))

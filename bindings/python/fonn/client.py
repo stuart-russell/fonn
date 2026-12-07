@@ -184,6 +184,14 @@ class Client:
     async def set_status(self, status: str) -> Any:
         return await self.request("status.set", {"status": status})
 
+    async def rest_request(
+        self, method: str, path: str, body: Optional[dict] = None
+    ) -> Any:
+        """Call an arbitrary relative Discord API path through the engine."""
+        return await self.request(
+            "rest.request", {"method": method, "path": path, "body": body}
+        )
+
     async def qr_login(
         self,
         on_qr: Optional[Callable[[str], None]] = None,
@@ -256,6 +264,9 @@ class SyncClient:
                 callback(event)
 
         self._submit(run())
+
+    def rest_request(self, method: str, path: str, body: Optional[dict] = None) -> Any:
+        return self.request("rest.request", {"method": method, "path": path, "body": body})
 
     def qr_login(self, on_qr: Optional[Callable[[str], None]] = None) -> bool:
         return self._submit(self._client.qr_login(on_qr))

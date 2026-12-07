@@ -252,6 +252,18 @@ impl Runtime {
         send_message(&token, channel_id, content).await
     }
 
+    /// Raw REST escape hatch for endpoints without a dedicated runtime method.
+    pub async fn rest_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, LoginError> {
+        let token = self.token()?;
+        ensure_fingerprint(&token).await;
+        fonn_http::rest_request(&token, method, path, body).await
+    }
+
     pub async fn friends(&self) -> Result<Vec<FriendSummary>, LoginError> {
         let token = self.token()?;
         ensure_fingerprint(&token).await;
