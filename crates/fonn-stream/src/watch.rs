@@ -93,16 +93,22 @@ pub async fn run(
                         for packet in ready {
                             let pushed = assembler.push(&packet.borrowed());
                             if pushed.lost {
+                                eprintln!("[stream] frame lost or damaged; asking for a keyframe");
                                 request_keyframe(&voice, &mut last_keyframe).await;
                             }
                             let Some(frame) = pushed.frame else { continue };
                             frame_count += 1;
                             if frame_count <= 5 || frame_count.is_multiple_of(100) {
+                                let types: Vec<u8> = crate::packet::nal_units(&frame.data)
+                                    .iter()
+                                    .filter_map(|unit| unit.first().map(|header| header & 0x1f))
+                                    .collect();
                                 eprintln!(
-                                    "[stream] assembled frame {frame_count}: {} bytes, keyframe {}, ts {}",
+                                    "[stream] assembled frame {frame_count}: {} bytes, keyframe {}, ts {}, NAL {:?}",
                                     frame.data.len(),
                                     frame.keyframe,
-                                    frame.timestamp
+                                    frame.timestamp,
+                                    types
                                 );
                             }
                             let size = frame.data.len();
@@ -293,10 +299,28 @@ async fn udp_reader(
             // A stream connection carries the stream's Opus audio on its own
             // SSRC. The assembler only understands H.264; passing audio into
             // it damages every video frame.
-            if parsed.payload_type != rtp::H264 {
+            if parsed.payload_type == rtp::H264 {
+                Incoming::Rtp(OwnedRtp::from(parsed))
+            } else if parsed.payload_type == rtp::H264_RTX {
+                // RFC 4588: the RTX payload starts with the original sequence
+                // number, then the original payload. Put it back into the
+                // media stream so a NACK can repair a gap.
+                let payload = parsed.payload;
+                if payload.len() < 2 {
+                    continue;
+                }
+                let sequence = u16::from_be_bytes([payload[0], payload[1]]);
+                Incoming::Rtp(OwnedRtp {
+                    payload_type: rtp::H264,
+                    marker: parsed.marker,
+                    sequence,
+                    timestamp: parsed.timestamp,
+                    ssrc: parsed.ssrc,
+                    payload: payload[2..].to_vec(),
+                })
+            } else {
                 continue;
             }
-            Incoming::Rtp(OwnedRtp::from(parsed))
         } else {
             continue;
         };
