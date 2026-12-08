@@ -130,7 +130,8 @@ pub async fn run(
                                 continue;
                             };
                             let Some(decoded) = decoder.decode(&decrypted)? else {
-                                eprintln!("[stream] frame did not produce a picture");
+                                eprintln!("[stream] frame did not produce a picture; asking for a keyframe");
+                                request_keyframe(&voice, &mut last_keyframe).await;
                                 continue;
                             };
                             if frame_count == 1 {
