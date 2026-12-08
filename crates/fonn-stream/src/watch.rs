@@ -46,7 +46,7 @@ pub async fn run(
     let mut reorder = Reorder::default();
     let mut assembler = Assembler::new();
     let mut decoder = Decoder::new()?;
-    let mut preview = Preview::new(480, 270);
+    let mut preview = Preview::new(1280, 720);
     let mut last_preview: Option<Instant> = None;
     let mut last_keyframe: Option<Instant> = None;
     let mut rtp_count = 0u64;
@@ -152,7 +152,7 @@ pub async fn run(
                                 decoded.width,
                                 decoded.height,
                                 &decoded.rgba,
-                                70,
+                                85,
                             );
                             let (width, height, jpeg) = match previewed {
                                 Ok(preview) => preview,
