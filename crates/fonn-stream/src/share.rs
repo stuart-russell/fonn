@@ -77,7 +77,7 @@ pub async fn run(
     };
     let step = 90_000 / options.fps.max(1);
     let mut report = tokio::time::interval(Duration::from_secs(1));
-    let mut previewer = Preview::new(1280, 720);
+    let mut previewer = Preview::new(3840, 2160);
     let mut last_preview: Option<Instant> = None;
 
     if let Some(event) = preview_event(

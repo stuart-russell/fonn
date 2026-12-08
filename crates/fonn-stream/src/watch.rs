@@ -14,7 +14,6 @@ use crate::rtp::{self, Transport, HEADER, RTCP_CLEAR};
 use crate::voice::StreamVoice;
 use crate::StreamEvent;
 
-const PREVIEW_INTERVAL: Duration = Duration::from_millis(33);
 const KEYFRAME_GAP: Duration = Duration::from_millis(500);
 
 enum Incoming {
@@ -46,8 +45,7 @@ pub async fn run(
     let mut reorder = Reorder::default();
     let mut assembler = Assembler::new();
     let mut decoder = Decoder::new()?;
-    let mut preview = Preview::new(1280, 720);
-    let mut last_preview: Option<Instant> = None;
+    let mut preview = Preview::new(3840, 2160);
     let mut last_keyframe: Option<Instant> = None;
     let mut rtp_count = 0u64;
     let mut frame_count = 0u64;
@@ -143,11 +141,6 @@ pub async fn run(
                             if *pause.borrow() {
                                 continue;
                             }
-                            let now = Instant::now();
-                            if last_preview.is_some_and(|last| now.duration_since(last) < PREVIEW_INTERVAL) {
-                                continue;
-                            }
-                            last_preview = Some(now);
                             let previewed = preview.frame(
                                 decoded.width,
                                 decoded.height,
