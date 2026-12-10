@@ -613,6 +613,25 @@ impl Runtime {
                     .await;
             }
         }
+        // If the gateway already has us in this channel (e.g. a previous
+        // transport connect failed after Discord recorded the join), a
+        // same-channel voice-state update is a no-op server-side: Discord
+        // never re-sends the session/endpoint events the pending join waits
+        // for, and reconnect stalls forever. Cycle out and back in to force
+        // a fresh session.
+        let already_in_channel = {
+            let channels = self.inner.state.voice_channels.read().unwrap();
+            channels
+                .get(guild_id)
+                .and_then(|guild| guild.get(&user_id))
+                .map(|current| current == channel_id)
+                .unwrap_or(false)
+        };
+        if already_in_channel {
+            gateway
+                .update_voice_state(guild_id, None, muted || deafened, deafened)
+                .await;
+        }
         let state = {
             let mut state = self.inner.voice_state.lock().unwrap();
             state.guild_id = Some(guild_id.to_string());
