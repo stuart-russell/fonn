@@ -26,6 +26,8 @@ enum Incoming {
 struct FrameJob {
     data: Vec<u8>,
     keyframe: bool,
+    /// RTP timestamp (90kHz clock) for pacing encodes to the source rate.
+    timestamp: u32,
 }
 
 /// Outcome of a job, reported back to the async receive loop.
@@ -175,6 +177,7 @@ pub async fn run(
                             match job_tx.try_send(FrameJob {
                                 data: decrypted,
                                 keyframe: frame.keyframe,
+                                timestamp: frame.timestamp,
                             }) {
                                 Ok(()) => {}
                                 Err(TrySendError::Full(_)) => {
@@ -273,7 +276,7 @@ fn worker_loop(
     mut decoder: Decoder,
 ) {
     let mut preview = Preview::new(3840, 2160);
-    let mut last_preview_at: Option<Instant> = None;
+    let mut last_emit_ts: Option<u32> = None;
     let mut first_picture = true;
     while let Ok(job) = rx.recv() {
         let decoded = match decoder.decode(&job.data) {
@@ -294,15 +297,17 @@ fn worker_loop(
                 decoded.width, decoded.height
             );
         }
-        let now = Instant::now();
+        // Pace by RTP timestamp (90kHz): emit at most one preview per 33ms of
+        // *source* time. Wall-clock pacing interacts with the ~33ms job
+        // period at 30fps and randomly skips half the frames.
         if !job.keyframe
-            && last_preview_at
-                .map(|at| now.duration_since(at) < Duration::from_millis(33))
+            && last_emit_ts
+                .map(|at| job.timestamp.wrapping_sub(at) < 3000)
                 .unwrap_or(false)
         {
             continue;
         }
-        last_preview_at = Some(now);
+        last_emit_ts = Some(job.timestamp);
         let (width, height, jpeg) =
             match preview.frame(decoded.width, decoded.height, &decoded.rgba, 85) {
                 Ok(previewed) => previewed,
