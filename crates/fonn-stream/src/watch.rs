@@ -50,6 +50,7 @@ pub async fn run(
     let mut rtp_count = 0u64;
     let mut frame_count = 0u64;
     let mut previews = 0u32;
+    let mut last_preview_at: Option<Instant> = None;
     let mut stats_at = Instant::now();
     let mut report = tokio::time::interval(Duration::from_secs(1));
     request_keyframe(&voice, &mut last_keyframe).await;
@@ -141,6 +142,20 @@ pub async fn run(
                             if *pause.borrow() {
                                 continue;
                             }
+                            // Pace JPEG encodes: decode runs for every frame
+                            // (reference frames), but encoding + emit at most
+                            // ~30/s and skipping encodes when behind keeps the
+                            // receive loop draining the socket instead of
+                            // backing up the RTP channel and losing packets.
+                            let now = Instant::now();
+                            if !frame.keyframe
+                                && last_preview_at
+                                    .map(|at| now.duration_since(at) < Duration::from_millis(33))
+                                    .unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            last_preview_at = Some(now);
                             let previewed = preview.frame(
                                 decoded.width,
                                 decoded.height,
@@ -154,10 +169,6 @@ pub async fn run(
                                     continue;
                                 }
                             };
-                            eprintln!(
-                                "[stream] preview {width}x{height}, {} JPEG bytes",
-                                jpeg.len()
-                            );
                             let jpeg_base64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
                             if events
                                 .send(StreamEvent::Frame {

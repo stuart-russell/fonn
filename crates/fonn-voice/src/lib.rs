@@ -378,6 +378,10 @@ struct Playback {
     frames: VecDeque<(f32, f32)>,
     cursor: f64,
     step: f64,
+    ticks: u64,
+    voice_ticks: u64,
+    underrun_frames: u64,
+    dropped_frames: u64,
 }
 
 impl Default for Playback {
@@ -386,6 +390,10 @@ impl Default for Playback {
             frames: VecDeque::new(),
             cursor: 0.0,
             step: 1.0,
+            ticks: 0,
+            voice_ticks: 0,
+            underrun_frames: 0,
+            dropped_frames: 0,
         }
     }
 }
@@ -402,6 +410,10 @@ impl Playback {
 
     /// Appends one decoded tick of interleaved stereo `i16` samples.
     fn push_tick(&mut self, mixed: &[i32]) {
+        self.ticks += 1;
+        if mixed.iter().any(|sample| *sample != 0) {
+            self.voice_ticks += 1;
+        }
         for pair in mixed.as_chunks::<2>().0 {
             let left = pair[0].clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
             let right = pair[1].clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
@@ -410,6 +422,7 @@ impl Playback {
         }
         while self.frames.len() > MAX_BUFFERED_FRAMES {
             self.frames.pop_front();
+            self.dropped_frames += 1;
         }
     }
 
@@ -417,6 +430,7 @@ impl Playback {
     fn next_frame(&mut self) -> (f32, f32) {
         if self.frames.len() < 2 {
             self.cursor = 0.0;
+            self.underrun_frames += 1;
             return (0.0, 0.0);
         }
         while self.cursor >= 1.0 && self.frames.len() > 2 {
@@ -653,8 +667,36 @@ fn run_output(
     .map_err(|error| error.to_string())?;
     stream.play().map_err(|error| error.to_string())?;
 
+    let mut report_loops = 0u32;
+    let mut last = (0u64, 0u64, 0u64, 0u64);
     while !stop.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(50));
+        report_loops += 1;
+        if report_loops >= 100 {
+            report_loops = 0;
+            let (snapshot, buffered_ms) = {
+                let playback = playback.lock().unwrap();
+                (
+                    (
+                        playback.ticks,
+                        playback.voice_ticks,
+                        playback.underrun_frames,
+                        playback.dropped_frames,
+                    ),
+                    playback.frames.len() as u64 * 1000 / u64::from(VOICE_SAMPLE_RATE),
+                )
+            };
+            eprintln!(
+                "[voice] playback (5s): ticks +{} (voice +{}), underrun frames +{}, \
+                 dropped frames +{}, buffered {}ms",
+                snapshot.0 - last.0,
+                snapshot.1 - last.1,
+                snapshot.2 - last.2,
+                snapshot.3 - last.3,
+                buffered_ms,
+            );
+            last = snapshot;
+        }
     }
     drop(stream);
     Ok(())
