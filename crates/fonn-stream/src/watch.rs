@@ -28,6 +28,9 @@ struct FrameJob {
     keyframe: bool,
     /// RTP timestamp (90kHz clock) for pacing encodes to the source rate.
     timestamp: u32,
+    /// Assembled-frame sequence number, for detecting dropped jobs: a gap
+    /// breaks the decoder reference chain until the next keyframe.
+    index: u64,
 }
 
 /// Outcome of a job, reported back to the async receive loop.
@@ -67,7 +70,7 @@ pub async fn run(
     // frames through a small mailbox and drops-and-counts when saturated.
     let decoder = Decoder::new()?;
     let (job_tx, job_rx): (SyncSender<FrameJob>, StdReceiver<FrameJob>) =
-        std::sync::mpsc::sync_channel(4);
+        std::sync::mpsc::sync_channel(64);
     let (outcome_tx, mut outcome_rx) = tokio::sync::mpsc::unbounded_channel::<FrameOutcome>();
     let worker_events = events.clone();
     let worker_key = key.clone();
@@ -178,6 +181,7 @@ pub async fn run(
                                 data: decrypted,
                                 keyframe: frame.keyframe,
                                 timestamp: frame.timestamp,
+                                index: frame_count,
                             }) {
                                 Ok(()) => {}
                                 Err(TrySendError::Full(_)) => {
@@ -278,6 +282,8 @@ fn worker_loop(
     let mut preview = Preview::new(3840, 2160);
     let mut last_emit_ts: Option<u32> = None;
     let mut first_picture = true;
+    let mut last_index: Option<u64> = None;
+    let mut awaiting_keyframe = true;
     let mut decoded_count = 0u64;
     let mut no_picture = 0u64;
     let mut pacing_skipped = 0u64;
@@ -307,6 +313,21 @@ fn worker_loop(
             encode_ms = 0;
             worker_stats_at = Instant::now();
         }
+        // A dropped job (mailbox saturation) breaks the reference chain:
+        // following P-frames decode to nothing until the next keyframe.
+        // Detect the sequence gap and discard orphans instead of feeding
+        // them to the decoder (which also wastes the PLI budget).
+        let gap = last_index.is_some_and(|last| job.index > last + 1);
+        if gap {
+            awaiting_keyframe = true;
+        }
+        last_index = Some(job.index);
+        if awaiting_keyframe && !job.keyframe {
+            no_picture += 1;
+            let _ = outcomes.send(FrameOutcome::NoPicture);
+            continue;
+        }
+        awaiting_keyframe = false;
         let decode_started = Instant::now();
         let decoded = match decoder.decode(&job.data) {
             Ok(decoded) => decoded,
