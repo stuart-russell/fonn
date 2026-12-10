@@ -157,6 +157,7 @@ impl VoiceManager {
             Err(error) => eprintln!("[voice] output unavailable: {error}"),
         }
 
+        eprintln!("[voice] RTP endpoint: {}", connection.endpoint);
         {
             let mut driver = self.driver.lock().await;
             if let Err(error) = driver.connect(connection).await {

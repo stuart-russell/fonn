@@ -1577,7 +1577,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "fonn"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "fonn-client",
  "fonn-protocol",
@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-auth"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "base64 0.22.1",
  "fonn-http",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-cli"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "clap",
  "fonn-client",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-client"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "fonn-protocol",
  "serde_json",
@@ -1624,11 +1624,11 @@ dependencies = [
 
 [[package]]
 name = "fonn-core"
-version = "0.11.4"
+version = "0.11.5"
 
 [[package]]
 name = "fonn-engine"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "clap",
  "fonn-http",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-example-rust"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "fonn-client",
  "serde_json",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-gateway"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "base64 0.22.1",
  "fonn-http",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-http"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "base64 0.22.1",
  "fonn-model",
@@ -1678,14 +1678,14 @@ dependencies = [
 
 [[package]]
 name = "fonn-model"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "fonn-protocol"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1693,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-rpc"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "async-trait",
  "serde",
@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-runtime"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "async-trait",
  "fonn-auth",
@@ -1723,7 +1723,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-state"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "fonn-model",
  "serde",
@@ -1731,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-store"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "fonn-http",
  "fonn-model",
@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-stream"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "fonn-voice"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "async-trait",
  "cpal",
@@ -5947,11 +5947,9 @@ checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
 dependencies = [
  "futures-util",
  "log",
- "native-tls",
  "rustls 0.23.48",
  "rustls-pki-types",
  "tokio",
- "tokio-native-tls",
  "tokio-rustls 0.26.6",
  "tungstenite 0.26.2",
  "webpki-roots 0.26.11",
@@ -6273,7 +6271,6 @@ dependencies = [
  "http",
  "httparse",
  "log",
- "native-tls",
  "rand 0.9.5",
  "rustls 0.23.48",
  "rustls-pki-types",
