@@ -540,8 +540,12 @@ async fn run_connection(
     let (ws, _resp) =
         match tokio::time::timeout(Duration::from_secs(15), connect_async(request)).await {
             Ok(Ok(connected)) => connected,
-            Ok(Err(_)) | Err(_) => {
-                eprintln!("[gateway] connect failed, will retry");
+            Ok(Err(error)) => {
+                eprintln!("[gateway] connect failed: {error:?}, will retry");
+                return ConnectionOutcome::Retry;
+            }
+            Err(_) => {
+                eprintln!("[gateway] connect timed out, will retry");
                 return ConnectionOutcome::Retry;
             }
         };
