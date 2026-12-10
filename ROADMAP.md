@@ -54,7 +54,7 @@ items are confirm-it-works checks, not new features.
 
 | Feature | Capability | Priority | Notes / gaps |
 |---|---|---|---|
-| Voice join/leave, mic capture, playback, mute/deafen, device hot-swap, mic level | ✅ | — | Audio devices live on the engine host |
+| Voice join/leave, mic capture, playback, mute/deafen, device hot-swap, mic level | ✅ | — | Audio devices live on the engine host. Self-state is emitted as soon as a join is *requested* (not only once the transport connects) so frontends can show a connecting panel; connect failures emit `VoiceError` and clear that state |
 | Go Live share (screen/window/portal, presets, DAVE) and watch | ✅ | — | Watch pipeline needs live re-verification — see Chord roadmap step 0 |
 | Speaking indicators for frontends | 🟡 | P1 | `VoiceEvent::Speaking` feeds local RPC only; engine clients get nothing |
 | Camera video | ❌ | P1 | `self_video: false` hardcoded; "later milestone" per README |

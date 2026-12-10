@@ -633,6 +633,11 @@ impl Runtime {
                 state.deafened,
             )
             .await;
+        // Publish the requested connection immediately so frontends can show
+        // the voice panel (and mute/deafen state) while the voice transport
+        // is still connecting; a failed connect clears it again via
+        // `clear_voice_state` in `try_voice_connect`.
+        emit_self_state(self.inner.runtime_sink.as_ref(), &state);
         send_rpc_event(
             &self.inner,
             "VOICE_CHANNEL_SELECT",
