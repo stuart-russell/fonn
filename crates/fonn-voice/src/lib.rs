@@ -382,6 +382,7 @@ struct Playback {
     voice_ticks: u64,
     underrun_frames: u64,
     dropped_frames: u64,
+    lost_packets: u64,
 }
 
 impl Default for Playback {
@@ -394,6 +395,7 @@ impl Default for Playback {
             voice_ticks: 0,
             underrun_frames: 0,
             dropped_frames: 0,
+            lost_packets: 0,
         }
     }
 }
@@ -510,14 +512,20 @@ impl EventHandler for VoiceTickHandler {
                 return None;
             }
             let mut mixed = vec![0i32; TICK_FRAMES * 2];
+            let mut lost = 0u64;
             for voice in tick.speaking.values() {
+                if voice.packet.is_none() {
+                    lost += 1;
+                }
                 if let Some(pcm) = &voice.decoded_voice {
                     for (index, sample) in pcm.iter().take(mixed.len()).enumerate() {
                         mixed[index] += i32::from(*sample);
                     }
                 }
             }
-            self.playback.lock().unwrap().push_tick(&mixed);
+            let mut playback = self.playback.lock().unwrap();
+            playback.lost_packets += lost;
+            playback.push_tick(&mixed);
         }
         None
     }
@@ -668,7 +676,7 @@ fn run_output(
     stream.play().map_err(|error| error.to_string())?;
 
     let mut report_loops = 0u32;
-    let mut last = (0u64, 0u64, 0u64, 0u64);
+    let mut last = (0u64, 0u64, 0u64, 0u64, 0u64);
     while !stop.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(50));
         report_loops += 1;
@@ -682,15 +690,17 @@ fn run_output(
                         playback.voice_ticks,
                         playback.underrun_frames,
                         playback.dropped_frames,
+                        playback.lost_packets,
                     ),
                     playback.frames.len() as u64 * 1000 / u64::from(VOICE_SAMPLE_RATE),
                 )
             };
             eprintln!(
-                "[voice] playback (5s): ticks +{} (voice +{}), underrun frames +{}, \
-                 dropped frames +{}, buffered {}ms",
+                "[voice] playback (5s): ticks +{} (voice +{}), lost packets +{}, \
+                 underrun frames +{}, dropped frames +{}, buffered {}ms",
                 snapshot.0 - last.0,
                 snapshot.1 - last.1,
+                snapshot.4 - last.4,
                 snapshot.2 - last.2,
                 snapshot.3 - last.3,
                 buffered_ms,

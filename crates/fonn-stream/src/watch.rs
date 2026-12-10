@@ -278,7 +278,36 @@ fn worker_loop(
     let mut preview = Preview::new(3840, 2160);
     let mut last_emit_ts: Option<u32> = None;
     let mut first_picture = true;
+    let mut decoded_count = 0u64;
+    let mut no_picture = 0u64;
+    let mut pacing_skipped = 0u64;
+    let mut decode_ms = 0u128;
+    let mut encode_ms = 0u128;
+    let mut worker_stats_at = Instant::now();
     while let Ok(job) = rx.recv() {
+        if worker_stats_at.elapsed() >= Duration::from_secs(5) {
+            eprintln!(
+                "[stream] worker (5s): decoded {decoded_count}, no-picture {no_picture}, \
+                 pacing-skipped {pacing_skipped}, decode avg {:.1}ms, encode avg {:.1}ms",
+                if decoded_count > 0 {
+                    decode_ms as f64 / decoded_count as f64
+                } else {
+                    0.0
+                },
+                if decoded_count > 0 {
+                    encode_ms as f64 / decoded_count as f64
+                } else {
+                    0.0
+                },
+            );
+            decoded_count = 0;
+            no_picture = 0;
+            pacing_skipped = 0;
+            decode_ms = 0;
+            encode_ms = 0;
+            worker_stats_at = Instant::now();
+        }
+        let decode_started = Instant::now();
         let decoded = match decoder.decode(&job.data) {
             Ok(decoded) => decoded,
             Err(error) => {
@@ -286,10 +315,13 @@ fn worker_loop(
                 return;
             }
         };
+        decode_ms += decode_started.elapsed().as_millis();
         let Some(decoded) = decoded else {
+            no_picture += 1;
             let _ = outcomes.send(FrameOutcome::NoPicture);
             continue;
         };
+        decoded_count += 1;
         if first_picture {
             first_picture = false;
             eprintln!(
@@ -297,25 +329,29 @@ fn worker_loop(
                 decoded.width, decoded.height
             );
         }
-        // Pace by RTP timestamp (90kHz): emit at most one preview per 33ms of
-        // *source* time. Wall-clock pacing interacts with the ~33ms job
-        // period at 30fps and randomly skips half the frames.
+        // Pace by RTP timestamp (90kHz): emit at most one preview per ~33ms of
+        // *source* time, with the gate just under 3000 because sender
+        // timestamps quantise around it (alternating 2970/3030 deltas at
+        // 30fps would otherwise skip every second frame).
         if !job.keyframe
             && last_emit_ts
-                .map(|at| job.timestamp.wrapping_sub(at) < 3000)
+                .map(|at| job.timestamp.wrapping_sub(at) < 2900)
                 .unwrap_or(false)
         {
+            pacing_skipped += 1;
             continue;
         }
         last_emit_ts = Some(job.timestamp);
-        let (width, height, jpeg) =
-            match preview.frame(decoded.width, decoded.height, &decoded.rgba, 85) {
-                Ok(previewed) => previewed,
-                Err(error) => {
-                    eprintln!("[stream] preview failed: {error}");
-                    continue;
-                }
-            };
+        let encode_started = Instant::now();
+        let previewed = preview.frame(decoded.width, decoded.height, &decoded.rgba, 85);
+        encode_ms += encode_started.elapsed().as_millis();
+        let (width, height, jpeg) = match previewed {
+            Ok(previewed) => previewed,
+            Err(error) => {
+                eprintln!("[stream] preview failed: {error}");
+                continue;
+            }
+        };
         let jpeg_base64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
         if events
             .send(StreamEvent::Frame {
