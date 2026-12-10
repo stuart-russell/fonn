@@ -1,5 +1,6 @@
 //! The incoming Go Live worker: receive, reorder, decrypt, decode, preview.
 
+use std::sync::mpsc::{Receiver as StdReceiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,19 @@ const KEYFRAME_GAP: Duration = Duration::from_millis(500);
 enum Incoming {
     Rtp(OwnedRtp),
     Rtcp(Vec<u8>),
+}
+
+/// One decrypted frame handed to the decode worker thread.
+struct FrameJob {
+    data: Vec<u8>,
+    keyframe: bool,
+}
+
+/// Outcome of a job, reported back to the async receive loop.
+enum FrameOutcome {
+    Previewed,
+    NoPicture,
+    Fatal(String),
 }
 
 pub async fn run(
@@ -44,13 +58,36 @@ pub async fn run(
     let mut messages = voice.take_events();
     let mut reorder = Reorder::default();
     let mut assembler = Assembler::new();
-    let mut decoder = Decoder::new()?;
-    let mut preview = Preview::new(3840, 2160);
+    // Decode + JPEG encode are far too heavy to run inline between socket
+    // reads: they block tokio workers, starve unrelated tasks (voice ticks,
+    // mic levels), and back up the RTP channel until packets drop. A
+    // dedicated thread owns both; the async loop only hands it decrypted
+    // frames through a small mailbox and drops-and-counts when saturated.
+    let decoder = Decoder::new()?;
+    let (job_tx, job_rx): (SyncSender<FrameJob>, StdReceiver<FrameJob>) =
+        std::sync::mpsc::sync_channel(4);
+    let (outcome_tx, mut outcome_rx) = tokio::sync::mpsc::unbounded_channel::<FrameOutcome>();
+    let worker_events = events.clone();
+    let worker_key = key.clone();
+    let worker_user = streamer.to_string();
+    let _worker = std::thread::Builder::new()
+        .name("stream-watch-decode".to_string())
+        .spawn(move || {
+            worker_loop(
+                job_rx,
+                outcome_tx,
+                worker_events,
+                worker_key,
+                worker_user,
+                decoder,
+            )
+        })
+        .map_err(|error| format!("could not start the stream decode thread: {error}"))?;
     let mut last_keyframe: Option<Instant> = None;
     let mut rtp_count = 0u64;
     let mut frame_count = 0u64;
     let mut previews = 0u32;
-    let mut last_preview_at: Option<Instant> = None;
+    let mut dropped_jobs = 0u64;
     let mut stats_at = Instant::now();
     let mut report = tokio::time::interval(Duration::from_secs(1));
     request_keyframe(&voice, &mut last_keyframe).await;
@@ -128,70 +165,22 @@ pub async fn run(
                                 request_keyframe(&voice, &mut last_keyframe).await;
                                 continue;
                             };
-                            let Some(decoded) = decoder.decode(&decrypted)? else {
-                                eprintln!("[stream] frame did not produce a picture; asking for a keyframe");
-                                request_keyframe(&voice, &mut last_keyframe).await;
-                                continue;
-                            };
-                            if frame_count == 1 {
-                                eprintln!(
-                                    "[stream] first picture {}x{}",
-                                    decoded.width, decoded.height
-                                );
-                            }
                             if *pause.borrow() {
                                 continue;
                             }
-                            // Pace JPEG encodes: decode runs for every frame
-                            // (reference frames), but encoding + emit at most
-                            // ~30/s and skipping encodes when behind keeps the
-                            // receive loop draining the socket instead of
-                            // backing up the RTP channel and losing packets.
-                            let now = Instant::now();
-                            if !frame.keyframe
-                                && last_preview_at
-                                    .map(|at| now.duration_since(at) < Duration::from_millis(33))
-                                    .unwrap_or(false)
-                            {
-                                continue;
-                            }
-                            last_preview_at = Some(now);
-                            let previewed = preview.frame(
-                                decoded.width,
-                                decoded.height,
-                                &decoded.rgba,
-                                85,
-                            );
-                            let (width, height, jpeg) = match previewed {
-                                Ok(preview) => preview,
-                                Err(error) => {
-                                    eprintln!("[stream] preview failed: {error}");
-                                    continue;
+                            // Hand off to the decode thread without blocking.
+                            // A full mailbox means the worker is saturated:
+                            // drop this frame (counted in the stats line)
+                            // rather than stalling socket reads.
+                            match job_tx.try_send(FrameJob {
+                                data: decrypted,
+                                keyframe: frame.keyframe,
+                            }) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(_)) => {
+                                    dropped_jobs += 1;
                                 }
-                            };
-                            let jpeg_base64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
-                            if events
-                                .send(StreamEvent::Frame {
-                                    stream_key: key.clone(),
-                                    user_id: streamer.to_string(),
-                                    width,
-                                    height,
-                                    jpeg_base64,
-                                })
-                                .is_err()
-                            {
-                                eprintln!("[stream] no frame receivers");
-                            }
-                            previews += 1;
-                            if stats_at.elapsed() >= Duration::from_secs(5) {
-                                eprintln!(
-                                    "[stream] {:.1} previews/s, {} RTP, {} frames",
-                                    f64::from(previews) / stats_at.elapsed().as_secs_f64(),
-                                    rtp_count,
-                                    frame_count
-                                );
-                                previews = 0;
-                                stats_at = Instant::now();
+                                Err(TrySendError::Disconnected(_)) => {}
                             }
                         }
                         let asking = reorder.to_ask(now);
@@ -206,6 +195,31 @@ pub async fn run(
                         }
                     }
                     None => break Ok(()),
+                }
+            }
+            outcome = outcome_rx.recv() => {
+                match outcome {
+                    Some(FrameOutcome::Previewed) => {
+                        previews += 1;
+                        if stats_at.elapsed() >= Duration::from_secs(5) {
+                            eprintln!(
+                                "[stream] {:.1} previews/s, {} RTP, {} frames, {} jobs dropped",
+                                f64::from(previews) / stats_at.elapsed().as_secs_f64(),
+                                rtp_count,
+                                frame_count,
+                                dropped_jobs,
+                            );
+                            previews = 0;
+                            dropped_jobs = 0;
+                            stats_at = Instant::now();
+                        }
+                    }
+                    Some(FrameOutcome::NoPicture) => {
+                        eprintln!("[stream] frame did not produce a picture; asking for a keyframe");
+                        request_keyframe(&voice, &mut last_keyframe).await;
+                    }
+                    Some(FrameOutcome::Fatal(error)) => break Err(error),
+                    None => {}
                 }
             }
             message = messages.recv() => {
@@ -242,8 +256,76 @@ pub async fn run(
             }
         }
     };
+    drop(job_tx);
     reader.abort();
     result
+}
+
+/// Decode + preview worker. Runs on its own thread so codec work never blocks
+/// tokio workers; paces encodes to ~30/s (decode still runs for every job so
+/// reference frames stay valid).
+fn worker_loop(
+    rx: StdReceiver<FrameJob>,
+    outcomes: tokio::sync::mpsc::UnboundedSender<FrameOutcome>,
+    events: tokio::sync::broadcast::Sender<StreamEvent>,
+    key: String,
+    user_id: String,
+    mut decoder: Decoder,
+) {
+    let mut preview = Preview::new(3840, 2160);
+    let mut last_preview_at: Option<Instant> = None;
+    let mut first_picture = true;
+    while let Ok(job) = rx.recv() {
+        let decoded = match decoder.decode(&job.data) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                let _ = outcomes.send(FrameOutcome::Fatal(error));
+                return;
+            }
+        };
+        let Some(decoded) = decoded else {
+            let _ = outcomes.send(FrameOutcome::NoPicture);
+            continue;
+        };
+        if first_picture {
+            first_picture = false;
+            eprintln!(
+                "[stream] first picture {}x{}",
+                decoded.width, decoded.height
+            );
+        }
+        let now = Instant::now();
+        if !job.keyframe
+            && last_preview_at
+                .map(|at| now.duration_since(at) < Duration::from_millis(33))
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        last_preview_at = Some(now);
+        let (width, height, jpeg) =
+            match preview.frame(decoded.width, decoded.height, &decoded.rgba, 85) {
+                Ok(previewed) => previewed,
+                Err(error) => {
+                    eprintln!("[stream] preview failed: {error}");
+                    continue;
+                }
+            };
+        let jpeg_base64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        if events
+            .send(StreamEvent::Frame {
+                stream_key: key.clone(),
+                user_id: user_id.clone(),
+                width,
+                height,
+                jpeg_base64,
+            })
+            .is_err()
+        {
+            eprintln!("[stream] no frame receivers");
+        }
+        let _ = outcomes.send(FrameOutcome::Previewed);
+    }
 }
 
 async fn request_keyframe(voice: &StreamVoice, last: &mut Option<Instant>) {
