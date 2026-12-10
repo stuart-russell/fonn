@@ -64,45 +64,58 @@ pub fn available() -> Vec<ShareSource> {
         }];
     }
     let mut sources = vec![];
-    if let Ok(monitors) = xcap::Monitor::all() {
-        for monitor in monitors {
-            let id = monitor.id().unwrap_or(0);
-            let name = monitor
-                .friendly_name()
-                .or_else(|_| monitor.name())
-                .unwrap_or_else(|_| format!("Screen {id}"));
-            sources.push(ShareSource {
-                id: format!("monitor:{id}"),
-                kind: SourceKind::Screen,
-                name,
-                app_name: None,
-                width: monitor.width().unwrap_or(0),
-                height: monitor.height().unwrap_or(0),
-                requires_picker: false,
-            });
+    let monitors = match xcap::Monitor::all() {
+        Ok(monitors) => monitors,
+        Err(error) => {
+            eprintln!(
+                "[stream] monitor enumeration failed: {error} \
+                 (on macOS, grant the app Screen Recording permission to share)"
+            );
+            Vec::new()
         }
+    };
+    for monitor in monitors {
+        let id = monitor.id().unwrap_or(0);
+        let name = monitor
+            .friendly_name()
+            .or_else(|_| monitor.name())
+            .unwrap_or_else(|_| format!("Screen {id}"));
+        sources.push(ShareSource {
+            id: format!("monitor:{id}"),
+            kind: SourceKind::Screen,
+            name,
+            app_name: None,
+            width: monitor.width().unwrap_or(0),
+            height: monitor.height().unwrap_or(0),
+            requires_picker: false,
+        });
     }
-    if let Ok(windows) = xcap::Window::all() {
-        for window in windows {
-            let id = window.id().unwrap_or(0);
-            let title = window.title().unwrap_or_default();
-            if title.trim().is_empty() {
-                continue;
-            }
-            let app = window
-                .app_name()
-                .ok()
-                .filter(|name| !name.trim().is_empty());
-            sources.push(ShareSource {
-                id: format!("window:{id}"),
-                kind: SourceKind::Window,
-                name: title,
-                app_name: app,
-                width: window.width().unwrap_or(0),
-                height: window.height().unwrap_or(0),
-                requires_picker: false,
-            });
+    let windows = match xcap::Window::all() {
+        Ok(windows) => windows,
+        Err(error) => {
+            eprintln!("[stream] window enumeration failed: {error}");
+            Vec::new()
         }
+    };
+    for window in windows {
+        let id = window.id().unwrap_or(0);
+        let title = window.title().unwrap_or_default();
+        if title.trim().is_empty() {
+            continue;
+        }
+        let app = window
+            .app_name()
+            .ok()
+            .filter(|name| !name.trim().is_empty());
+        sources.push(ShareSource {
+            id: format!("window:{id}"),
+            kind: SourceKind::Window,
+            name: title,
+            app_name: app,
+            width: window.width().unwrap_or(0),
+            height: window.height().unwrap_or(0),
+            requires_picker: false,
+        });
     }
     sources.sort_by_key(|source| (source.kind as u8, source.name.to_lowercase()));
     sources
