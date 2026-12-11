@@ -350,13 +350,14 @@ fn worker_loop(
                 decoded.width, decoded.height
             );
         }
-        // Pace by RTP timestamp (90kHz): emit at most one preview per ~33ms of
-        // *source* time, with the gate just under 3000 because sender
-        // timestamps quantise around it (alternating 2970/3030 deltas at
-        // 30fps would otherwise skip every second frame).
+        // Pace by RTP timestamp (90kHz): emit at most one preview per ~16ms of
+        // *source* time (60/s), matching the source rate for 30/60fps streams.
+        // The gate sits just under the quantised per-frame deltas (2970/3030
+        // at 30fps, ~1470/1530 at 60fps) so no source frames are skipped;
+        // anything faster is bounded by encode throughput and the mailbox.
         if !job.keyframe
             && last_emit_ts
-                .map(|at| job.timestamp.wrapping_sub(at) < 2900)
+                .map(|at| job.timestamp.wrapping_sub(at) < 1450)
                 .unwrap_or(false)
         {
             pacing_skipped += 1;
