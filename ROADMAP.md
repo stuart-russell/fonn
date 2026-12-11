@@ -58,7 +58,7 @@ items are confirm-it-works checks, not new features.
 | Go Live share (screen/window/portal, presets, DAVE) and watch | ✅ | — | Watch pipeline needs live re-verification — see Chord roadmap step 0 |
 | Speaking indicators for frontends | 🟡 | P1 | `VoiceEvent::Speaking` feeds local RPC only; engine clients get nothing |
 | Camera video | ❌ | P1 | `self_video: false` hardcoded; "later milestone" per README |
-| Stream audio (share and watch) | ❌ | P1 | Opus PT declared in handshake but share sends none and watch discards the audio SSRC (`watch.rs`) |
+| Stream audio (share and watch) | 🟡 | P1 | **Watch side implemented:** Opus SSRC routed from the watch loop, DAVE-audio decrypt, opus2 decode with PLC, mixed into voice playback via an audio sink (`StreamManager::set_audio_sink`). Share side still sends no audio (no app-audio capture yet) |
 | Per-user volume/mute, push-to-talk, voice activity threshold, noise suppression / echo cancellation / AGC | ❌ | P1 | Not in `fonn-voice`; RPC `SET_USER_VOICE_SETTINGS` explicitly unsupported |
 | Soundboard send/receive | ❌ | P2 | |
 | DM / group-DM voice & video calls | ❌ | P1 | Voice join requires a guild+channel pair |

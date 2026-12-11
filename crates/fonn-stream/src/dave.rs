@@ -86,13 +86,25 @@ impl Dave {
     }
 
     pub fn decrypt(&mut self, sender: u64, frame: Vec<u8>) -> Option<Vec<u8>> {
-        match self.decrypt_media(sender, &frame)? {
+        match self.decrypt_media(sender, &frame, MediaType::VIDEO)? {
             Cow::Owned(decrypted) => Some(decrypted),
             Cow::Borrowed(_) => Some(frame),
         }
     }
 
-    fn decrypt_media<'a>(&mut self, sender: u64, frame: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+    pub fn decrypt_audio(&mut self, sender: u64, packet: Vec<u8>) -> Option<Vec<u8>> {
+        match self.decrypt_media(sender, &packet, MediaType::AUDIO)? {
+            Cow::Owned(decrypted) => Some(decrypted),
+            Cow::Borrowed(_) => Some(packet),
+        }
+    }
+
+    fn decrypt_media<'a>(
+        &mut self,
+        sender: u64,
+        frame: &'a [u8],
+        media: MediaType,
+    ) -> Option<Cow<'a, [u8]>> {
         if self.version == 0 {
             return Some(Cow::Borrowed(frame));
         }
@@ -103,7 +115,7 @@ impl Dave {
             self.unreadable = Some("not in the group yet".to_string());
             return None;
         };
-        match session.decrypt(sender, MediaType::VIDEO, frame) {
+        match session.decrypt(sender, media, frame) {
             Ok(decrypted) => Some(Cow::Owned(decrypted)),
             Err(error) => {
                 self.unreadable = Some(format!("{error:?}"));

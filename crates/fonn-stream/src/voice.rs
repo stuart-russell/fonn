@@ -10,7 +10,7 @@
 //! blocks incoming RTCP.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,6 +64,8 @@ pub struct StreamVoice {
     pub ssrc: u32,
     pub video_ssrc: u32,
     pub rtx_ssrc: u32,
+    /// SSRC of the stream's Opus audio track, once the sender announces it.
+    pub audio_ssrc: Arc<AtomicU32>,
     pub codec: VideoCodec,
     pub user_id: u64,
     outbound: mpsc::Sender<Outbound>,
@@ -274,6 +276,7 @@ impl StreamVoice {
             ssrc,
             video_ssrc,
             rtx_ssrc,
+            audio_ssrc: Arc::new(AtomicU32::new(0)),
             codec: VideoCodec::H264,
             user_id: identity.user,
             outbound,

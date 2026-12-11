@@ -262,6 +262,12 @@ impl Runtime {
         let voice_state = Arc::new(Mutex::new(VoiceSelfState::default()));
         let runtime_sink = Arc::clone(&config.event_sink);
         let streams = Arc::new(StreamManager::new());
+        {
+            let voice_for_stream_audio = Arc::clone(&voice);
+            streams.set_audio_sink(Arc::new(move |samples: &[i16]| {
+                voice_for_stream_audio.play_stream_audio(samples);
+            }));
+        }
         let mut stream_events = streams.subscribe();
         let stream_sink = Arc::clone(&config.event_sink);
         tokio::spawn(async move {

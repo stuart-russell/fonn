@@ -204,6 +204,15 @@ impl VoiceManager {
         *self.connected.lock().unwrap()
     }
 
+    /// Mixes externally decoded stream audio (Go Live watch) into the same
+    /// output as voice. Respects deafen, like received voice.
+    pub fn play_stream_audio(&self, samples: &[i16]) {
+        if self.deafened.load(Ordering::SeqCst) {
+            return;
+        }
+        self.playback.lock().unwrap().push_external(samples);
+    }
+
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<VoiceEvent> {
         self.events.subscribe()
     }
@@ -421,6 +430,18 @@ impl Playback {
             let right = pair[1].clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
             self.frames
                 .push_back((f32::from(left) / 32768.0, f32::from(right) / 32768.0));
+        }
+        while self.frames.len() > MAX_BUFFERED_FRAMES {
+            self.frames.pop_front();
+            self.dropped_frames += 1;
+        }
+    }
+
+    /// Appends externally decoded stereo `i16` samples (stream audio).
+    fn push_external(&mut self, samples: &[i16]) {
+        for pair in samples.as_chunks::<2>().0 {
+            self.frames
+                .push_back((f32::from(pair[0]) / 32768.0, f32::from(pair[1]) / 32768.0));
         }
         while self.frames.len() > MAX_BUFFERED_FRAMES {
             self.frames.pop_front();

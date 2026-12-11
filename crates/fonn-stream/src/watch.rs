@@ -1,5 +1,6 @@
 //! The incoming Go Live worker: receive, reorder, decrypt, decode, preview.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver as StdReceiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ const KEYFRAME_GAP: Duration = Duration::from_millis(500);
 enum Incoming {
     Rtp(OwnedRtp),
     Rtcp(Vec<u8>),
+    Audio { payload: Vec<u8>, timestamp: u32 },
 }
 
 /// One decrypted frame handed to the decode worker thread.
@@ -46,6 +48,7 @@ pub async fn run(
     streamer: u64,
     events: tokio::sync::broadcast::Sender<StreamEvent>,
     mut pause: tokio::sync::watch::Receiver<bool>,
+    audio_sink: Option<Arc<dyn Fn(&[i16]) + Send + Sync>>,
 ) -> Result<(), String> {
     voice.send_json(15, serde_json::json!({ "any": 100 }))?;
     let _ = events.send(StreamEvent::WatchStarted {
@@ -59,7 +62,12 @@ pub async fn run(
     );
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
-    let reader = tokio::spawn(udp_reader(voice.udp.clone(), voice.transport.clone(), tx));
+    let reader = tokio::spawn(udp_reader(
+        voice.udp.clone(),
+        voice.transport.clone(),
+        voice.audio_ssrc.clone(),
+        tx,
+    ));
     let mut messages = voice.take_events();
     let mut reorder = Reorder::default();
     let mut assembler = Assembler::new();
@@ -93,6 +101,14 @@ pub async fn run(
     let mut frame_count = 0u64;
     let mut previews = 0u32;
     let mut dropped_jobs = 0u64;
+    let mut audio_packets = 0u64;
+    let mut last_audio_ts: Option<u32> = None;
+    let mut audio_logged = false;
+    let mut opus_decoder = if audio_sink.is_some() {
+        opus2::Decoder::new(48_000, opus2::Channels::Stereo).ok()
+    } else {
+        None
+    };
     let mut stats_at = Instant::now();
     let mut report = tokio::time::interval(Duration::from_secs(1));
     request_keyframe(&voice, &mut last_keyframe).await;
@@ -196,6 +212,55 @@ pub async fn run(
                             let _ = send_sealed(&voice.udp, &voice.transport, nack, RTCP_CLEAR).await;
                         }
                     }
+                    Some(Incoming::Audio { payload, timestamp }) => {
+                        audio_packets += 1;
+                        if !*pause.borrow() {
+                            if let (Some(decoder), Some(sink)) =
+                                (&mut opus_decoder, &audio_sink)
+                            {
+                                // Conceal short timestamp gaps (20ms = 960
+                                // ticks at 48kHz) with Opus PLC.
+                                if let Some(prev) = last_audio_ts {
+                                    let missing =
+                                        (timestamp.wrapping_sub(prev) / 960).saturating_sub(1).min(3);
+                                    let mut plc = vec![0i16; 1920];
+                                    for _ in 0..missing {
+                                        if let Ok(n) = decoder.decode(&[], &mut plc, false) {
+                                            if n > 0 {
+                                                sink(&plc[..n * 2]);
+                                            }
+                                        }
+                                    }
+                                }
+                                let decrypted = {
+                                    let mut dave = voice.dave.lock().unwrap();
+                                    dave.decrypt_audio(streamer, payload)
+                                };
+                                if let Some(data) = decrypted {
+                                    let mut out = vec![0i16; 1920];
+                                    match decoder.decode(&data, &mut out, false) {
+                                        Ok(n) if n > 0 => {
+                                            if !audio_logged {
+                                                audio_logged = true;
+                                                eprintln!(
+                                                    "[stream] audio: first packet {} bytes -> {n} samples/ch",
+                                                    data.len()
+                                                );
+                                            }
+                                            sink(&out[..n * 2]);
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) => {
+                                            if !audio_logged {
+                                                eprintln!("[stream] audio decode failed: {error:?}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        last_audio_ts = Some(timestamp);
+                    }
                     Some(Incoming::Rtcp(packet)) => {
                         if let Some(reception) = rtp::reception(&packet, voice.video_ssrc) {
                             let _ = reception;
@@ -210,14 +275,16 @@ pub async fn run(
                         previews += 1;
                         if stats_at.elapsed() >= Duration::from_secs(5) {
                             eprintln!(
-                                "[stream] {:.1} previews/s, {} RTP, {} frames, {} jobs dropped",
+                                "[stream] {:.1} previews/s, {} RTP, {} frames, {} jobs dropped, {} audio pkts",
                                 f64::from(previews) / stats_at.elapsed().as_secs_f64(),
                                 rtp_count,
                                 frame_count,
                                 dropped_jobs,
+                                audio_packets,
                             );
                             previews = 0;
                             dropped_jobs = 0;
+                            audio_packets = 0;
                             stats_at = Instant::now();
                         }
                     }
@@ -235,6 +302,9 @@ pub async fn run(
                         eprintln!("[stream] video attributes: {}", data.to_string().chars().take(240).collect::<String>());
                         if let Some(ssrc) = data.get("video_ssrc").and_then(|v| v.as_u64()) {
                             voice.video_ssrc = ssrc as u32;
+                        }
+                        if let Some(ssrc) = data.get("audio_ssrc").and_then(|v| v.as_u64()) {
+                            voice.audio_ssrc.store(ssrc as u32, Ordering::Relaxed);
                         }
                         if let Some(ssrc) = data.get("rtx_ssrc").and_then(|v| v.as_u64()) {
                             voice.rtx_ssrc = ssrc as u32;
@@ -433,6 +503,7 @@ async fn send_sealed(
 async fn udp_reader(
     udp: Arc<UdpSocket>,
     transport: Arc<Mutex<Transport>>,
+    audio_ssrc: Arc<AtomicU32>,
     tx: tokio::sync::mpsc::Sender<Incoming>,
 ) {
     let mut buffer = vec![0u8; 2048];
@@ -481,6 +552,14 @@ async fn udp_reader(
                     ssrc: parsed.ssrc,
                     payload: payload[2..].to_vec(),
                 })
+            } else if parsed.payload_type == rtp::OPUS
+                || (audio_ssrc.load(Ordering::Relaxed) != 0
+                    && parsed.ssrc == audio_ssrc.load(Ordering::Relaxed))
+            {
+                Incoming::Audio {
+                    payload: parsed.payload.to_vec(),
+                    timestamp: parsed.timestamp,
+                }
             } else {
                 continue;
             }

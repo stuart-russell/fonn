@@ -50,6 +50,7 @@ struct Inner {
 pub struct StreamManager {
     events: broadcast::Sender<StreamEvent>,
     inner: Mutex<Inner>,
+    audio_sink: Mutex<Option<Arc<dyn Fn(&[i16]) + Send + Sync>>>,
 }
 
 impl Default for StreamManager {
@@ -64,7 +65,14 @@ impl StreamManager {
         Self {
             events,
             inner: Mutex::new(Inner::default()),
+            audio_sink: Mutex::new(None),
         }
+    }
+
+    /// Sets where decoded watched-stream audio goes (e.g. the voice output
+    /// mixer), mixed in realtime. Watches started afterwards use it.
+    pub fn set_audio_sink(&self, sink: Arc<dyn Fn(&[i16]) + Send + Sync>) {
+        *self.audio_sink.lock().unwrap() = Some(sink);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<StreamEvent> {
@@ -261,12 +269,20 @@ impl StreamManager {
             }
         };
         let (pause, pause_rx) = tokio_watch::channel(false);
+        let audio_sink = self.audio_sink.lock().unwrap().clone();
         let events = self.events.clone();
         let task_key = key.to_string();
         let task_signal = Arc::clone(&signal);
         let task = tokio::spawn(async move {
-            let outcome =
-                watch::run(task_key.clone(), voice, streamer, events.clone(), pause_rx).await;
+            let outcome = watch::run(
+                task_key.clone(),
+                voice,
+                streamer,
+                events.clone(),
+                pause_rx,
+                audio_sink,
+            )
+            .await;
             let _ = task_signal.delete_stream(&task_key).await;
             let _ = events.send(StreamEvent::WatchStopped {
                 stream_key: task_key.clone(),
