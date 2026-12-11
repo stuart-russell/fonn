@@ -284,6 +284,8 @@ fn worker_loop(
     let mut first_picture = true;
     let mut last_index: Option<u64> = None;
     let mut awaiting_keyframe = true;
+    let mut last_job_ts: Option<u32> = None;
+    let mut ema_delta: Option<f64> = None;
     let mut decoded_count = 0u64;
     let mut no_picture = 0u64;
     let mut pacing_skipped = 0u64;
@@ -317,6 +319,16 @@ fn worker_loop(
         // following P-frames decode to nothing until the next keyframe.
         // Detect the sequence gap and discard orphans instead of feeding
         // them to the decoder (which also wastes the PLI budget).
+        if let Some(prev) = last_job_ts {
+            let delta = f64::from(job.timestamp.wrapping_sub(prev));
+            if delta > 0.0 && delta < 90_000.0 {
+                ema_delta = Some(ema_delta.map_or(delta, |ema| ema * 0.9 + delta * 0.1));
+            }
+        }
+        last_job_ts = Some(job.timestamp);
+        let source_fps = ema_delta
+            .map(|delta| (90_000.0 / delta).round() as u32)
+            .unwrap_or(0);
         let gap = last_index.is_some_and(|last| job.index > last + 1);
         if gap {
             awaiting_keyframe = true;
@@ -381,6 +393,7 @@ fn worker_loop(
                 user_id: user_id.clone(),
                 width,
                 height,
+                fps: source_fps,
                 jpeg_base64,
             })
             .is_err()

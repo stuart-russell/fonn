@@ -81,6 +81,7 @@ pub enum RuntimeEvent {
         user_id: String,
         width: u32,
         height: u32,
+        fps: u32,
         jpeg_base64: String,
     },
     StreamError {
@@ -1122,12 +1123,14 @@ fn stream_runtime_event(event: FonnStreamEvent) -> RuntimeEvent {
             user_id,
             width,
             height,
+            fps,
             jpeg_base64,
         } => RuntimeEvent::StreamFrame {
             stream_key,
             user_id,
             width,
             height,
+            fps,
             jpeg_base64,
         },
         FonnStreamEvent::Error {

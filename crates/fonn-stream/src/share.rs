@@ -84,6 +84,7 @@ pub async fn run(
         &key,
         voice.user_id,
         &first,
+        options.fps,
         &mut previewer,
         &mut last_preview,
     ) {
@@ -167,6 +168,7 @@ pub async fn run(
                     &key,
                     voice.user_id,
                     &frame,
+                    options.fps,
                     &mut previewer,
                     &mut last_preview,
                 ) {
@@ -375,6 +377,7 @@ fn preview_event(
     key: &str,
     user_id: u64,
     frame: &Frame,
+    fps: u32,
     previewer: &mut Preview,
     last: &mut Option<Instant>,
 ) -> Option<StreamEvent> {
@@ -391,6 +394,7 @@ fn preview_event(
         user_id: user_id.to_string(),
         width,
         height,
+        fps,
         jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg),
     })
 }

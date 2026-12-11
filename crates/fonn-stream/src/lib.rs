@@ -121,6 +121,8 @@ pub enum StreamEvent {
         user_id: String,
         width: u32,
         height: u32,
+        /// Source frame rate measured from RTP timestamps (0 if unknown).
+        fps: u32,
         jpeg_base64: String,
     },
     Error {
