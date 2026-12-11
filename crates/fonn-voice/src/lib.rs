@@ -36,6 +36,8 @@ const VOICE_SAMPLE_RATE: u32 = 48_000;
 const TICK_FRAMES: usize = 960;
 /// Keep at most 400ms buffered to bound latency.
 const MAX_BUFFERED_FRAMES: usize = (VOICE_SAMPLE_RATE / 2) as usize;
+/// Stream-audio staging buffer, mixed into voice ticks; 200ms cap.
+const STREAM_AUDIO_CAP_FRAMES: usize = 9_600;
 
 #[derive(Debug, Clone)]
 pub struct VoiceConnectionInfo {
@@ -72,6 +74,7 @@ struct AudioStreamHandle {
 pub struct VoiceManager {
     driver: tokio::sync::Mutex<Driver>,
     playback: Arc<Mutex<Playback>>,
+    stream_audio: Arc<Mutex<VecDeque<(i16, i16)>>>,
     muted: AtomicBool,
     deafened: Arc<AtomicBool>,
     mic_level: Arc<AtomicU32>,
@@ -96,6 +99,7 @@ impl VoiceManager {
         let config = Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::default()));
         let mut driver = Driver::new(config);
         let playback = Arc::new(Mutex::new(Playback::default()));
+        let stream_audio = Arc::new(Mutex::new(VecDeque::new()));
         let deafened = Arc::new(AtomicBool::new(false));
         let (events, _) = tokio::sync::broadcast::channel(64);
         // Register once; songbird keeps global event handlers across reconnects.
@@ -103,6 +107,7 @@ impl VoiceManager {
             Event::Core(CoreEvent::VoiceTick),
             VoiceTickHandler {
                 playback: Arc::clone(&playback),
+                stream_audio: Arc::clone(&stream_audio),
                 deafened: Arc::clone(&deafened),
             },
         );
@@ -116,6 +121,7 @@ impl VoiceManager {
         Self {
             driver: tokio::sync::Mutex::new(driver),
             playback,
+            stream_audio,
             muted: AtomicBool::new(false),
             deafened,
             mic_level: Arc::new(AtomicU32::new(0)),
@@ -204,13 +210,23 @@ impl VoiceManager {
         *self.connected.lock().unwrap()
     }
 
-    /// Mixes externally decoded stream audio (Go Live watch) into the same
-    /// output as voice. Respects deafen, like received voice.
+    /// Stages externally decoded stream audio (Go Live watch) for mixing
+    /// into voice ticks. It must not be appended straight to the playback
+    /// buffer: ticks already push realtime audio, so a second realtime
+    /// producer would double-fill the buffer and chop everything. Respects
+    /// deafen, like received voice (the tick handler also skips mixing while
+    /// deafened, and the staging cap bounds buildup meanwhile).
     pub fn play_stream_audio(&self, samples: &[i16]) {
         if self.deafened.load(Ordering::SeqCst) {
             return;
         }
-        self.playback.lock().unwrap().push_external(samples);
+        let mut stream = self.stream_audio.lock().unwrap();
+        for pair in samples.as_chunks::<2>().0 {
+            stream.push_back((pair[0], pair[1]));
+        }
+        while stream.len() > STREAM_AUDIO_CAP_FRAMES {
+            stream.pop_front();
+        }
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<VoiceEvent> {
@@ -437,18 +453,6 @@ impl Playback {
         }
     }
 
-    /// Appends externally decoded stereo `i16` samples (stream audio).
-    fn push_external(&mut self, samples: &[i16]) {
-        for pair in samples.as_chunks::<2>().0 {
-            self.frames
-                .push_back((f32::from(pair[0]) / 32768.0, f32::from(pair[1]) / 32768.0));
-        }
-        while self.frames.len() > MAX_BUFFERED_FRAMES {
-            self.frames.pop_front();
-            self.dropped_frames += 1;
-        }
-    }
-
     /// Returns the next device frame, interpolating between buffered frames.
     fn next_frame(&mut self) -> (f32, f32) {
         if self.frames.len() < 2 {
@@ -504,6 +508,7 @@ fn write_frame(frame: &mut [f32], left: f32, right: f32) {
 
 struct VoiceTickHandler {
     playback: Arc<Mutex<Playback>>,
+    stream_audio: Arc<Mutex<VecDeque<(i16, i16)>>>,
     deafened: Arc<AtomicBool>,
 }
 
@@ -542,6 +547,14 @@ impl EventHandler for VoiceTickHandler {
                     for (index, sample) in pcm.iter().take(mixed.len()).enumerate() {
                         mixed[index] += i32::from(*sample);
                     }
+                }
+            }
+            {
+                let mut stream = self.stream_audio.lock().unwrap();
+                let n = stream.len().min(TICK_FRAMES);
+                for (index, (left, right)) in stream.drain(..n).enumerate() {
+                    mixed[index * 2] += i32::from(left);
+                    mixed[index * 2 + 1] += i32::from(right);
                 }
             }
             let mut playback = self.playback.lock().unwrap();
