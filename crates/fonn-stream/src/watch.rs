@@ -21,7 +21,12 @@ const KEYFRAME_GAP: Duration = Duration::from_millis(500);
 enum Incoming {
     Rtp(OwnedRtp),
     Rtcp(Vec<u8>),
-    Audio { payload: Vec<u8>, timestamp: u32 },
+    Audio {
+        payload: Vec<u8>,
+        timestamp: u32,
+        sequence: u16,
+        ssrc: u32,
+    },
 }
 
 /// One decrypted frame handed to the decode worker thread.
@@ -102,7 +107,7 @@ pub async fn run(
     let mut previews = 0u32;
     let mut dropped_jobs = 0u64;
     let mut audio_packets = 0u64;
-    let mut last_audio_ts: Option<u32> = None;
+    let mut audio_reorder = Reorder::with_give_up(Duration::from_millis(120));
     let mut audio_logged = false;
     let mut opus_decoder = if audio_sink.is_some() {
         opus2::Decoder::new(48_000, opus2::Channels::Stereo).ok()
@@ -212,54 +217,71 @@ pub async fn run(
                             let _ = send_sealed(&voice.udp, &voice.transport, nack, RTCP_CLEAR).await;
                         }
                     }
-                    Some(Incoming::Audio { payload, timestamp }) => {
+                    Some(Incoming::Audio {
+                        payload,
+                        timestamp,
+                        sequence,
+                        ssrc,
+                    }) => {
                         audio_packets += 1;
+                        // Reorder before decode: playout in arrival order
+                        // garbles Opus whenever the network jitters packets
+                        // past each other. The audio reorder buffer gives up
+                        // after 120ms and reports skipped sequences for PLC.
+                        let now = Instant::now();
+                        audio_reorder.insert(
+                            OwnedRtp {
+                                payload_type: rtp::OPUS,
+                                marker: false,
+                                sequence,
+                                timestamp,
+                                ssrc,
+                                payload,
+                            },
+                            now,
+                        );
+                        let (ready, skipped) = audio_reorder.ready(now);
                         if !*pause.borrow() {
                             if let (Some(decoder), Some(sink)) =
                                 (&mut opus_decoder, &audio_sink)
                             {
-                                // Conceal short timestamp gaps (20ms = 960
-                                // ticks at 48kHz) with Opus PLC.
-                                if let Some(prev) = last_audio_ts {
-                                    let missing =
-                                        (timestamp.wrapping_sub(prev) / 960).saturating_sub(1).min(3);
-                                    let mut plc = vec![0i16; 1920];
-                                    for _ in 0..missing {
-                                        if let Ok(n) = decoder.decode(&[], &mut plc, false) {
-                                            if n > 0 {
-                                                sink(&plc[..n * 2]);
-                                            }
+                                let mut plc = vec![0i16; 1920];
+                                for _ in 0..skipped.min(3) {
+                                    if let Ok(n) = decoder.decode(&[], &mut plc, false) {
+                                        if n > 0 {
+                                            sink(&plc[..n * 2]);
                                         }
                                     }
                                 }
-                                let decrypted = {
-                                    let mut dave = voice.dave.lock().unwrap();
-                                    dave.decrypt_audio(streamer, payload)
-                                };
-                                if let Some(data) = decrypted {
-                                    let mut out = vec![0i16; 1920];
-                                    match decoder.decode(&data, &mut out, false) {
-                                        Ok(n) if n > 0 => {
-                                            if !audio_logged {
-                                                audio_logged = true;
-                                                eprintln!(
-                                                    "[stream] audio: first packet {} bytes -> {n} samples/ch",
-                                                    data.len()
-                                                );
+                                for packet in ready {
+                                    let decrypted = {
+                                        let mut dave = voice.dave.lock().unwrap();
+                                        dave.decrypt_audio(streamer, packet.payload)
+                                    };
+                                    if let Some(data) = decrypted {
+                                        let mut out = vec![0i16; 1920];
+                                        match decoder.decode(&data, &mut out, false) {
+                                            Ok(n) if n > 0 => {
+                                                if !audio_logged {
+                                                    audio_logged = true;
+                                                    eprintln!(
+                                                        "[stream] audio: first packet {} bytes -> {n} samples/ch",
+                                                        data.len()
+                                                    );
+                                                }
+                                                sink(&out[..n * 2]);
                                             }
-                                            sink(&out[..n * 2]);
-                                        }
-                                        Ok(_) => {}
-                                        Err(error) => {
-                                            if !audio_logged {
-                                                eprintln!("[stream] audio decode failed: {error:?}");
+                                            Ok(_) => {}
+                                            Err(error) => {
+                                                if !audio_logged {
+                                                    eprintln!("[stream] audio decode failed: {error:?}");
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                        last_audio_ts = Some(timestamp);
                     }
                     Some(Incoming::Rtcp(packet)) => {
                         if let Some(reception) = rtp::reception(&packet, voice.video_ssrc) {
@@ -559,6 +581,8 @@ async fn udp_reader(
                 Incoming::Audio {
                     payload: parsed.payload.to_vec(),
                     timestamp: parsed.timestamp,
+                    sequence: parsed.sequence,
+                    ssrc: parsed.ssrc,
                 }
             } else {
                 continue;

@@ -52,7 +52,6 @@ struct Missing {
     asks: u32,
 }
 
-#[derive(Default)]
 pub struct Reorder {
     next: Option<u64>,
     first: Option<u64>,
@@ -60,6 +59,33 @@ pub struct Reorder {
     held: BTreeMap<u64, OwnedRtp>,
     missing: BTreeMap<u64, Missing>,
     count: u64,
+    give_up: Duration,
+}
+
+impl Default for Reorder {
+    fn default() -> Self {
+        Self {
+            next: None,
+            first: None,
+            highest: None,
+            held: BTreeMap::new(),
+            missing: BTreeMap::new(),
+            count: 0,
+            give_up: GIVE_UP,
+        }
+    }
+}
+
+impl Reorder {
+    /// A reorder buffer that gives up on missing packets after `give_up`
+    /// (audio playout wants ~100ms; video uses the longer default so RTX
+    /// retransmissions can repair gaps).
+    pub fn with_give_up(give_up: Duration) -> Self {
+        Self {
+            give_up,
+            ..Self::default()
+        }
+    }
 }
 
 impl Reorder {
@@ -126,7 +152,7 @@ impl Reorder {
             let waited = self
                 .missing
                 .get(&next)
-                .is_none_or(|missing| now.duration_since(missing.since) >= GIVE_UP);
+                .is_none_or(|missing| now.duration_since(missing.since) >= self.give_up);
             if !waited && self.held.len() < HELD {
                 break;
             }
