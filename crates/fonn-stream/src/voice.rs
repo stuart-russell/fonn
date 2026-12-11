@@ -97,6 +97,7 @@ impl StreamVoice {
                 .trim_start_matches("wss://")
                 .trim_end_matches('/')
         );
+        eprintln!("[stream] connecting to {url}");
         let (mut ws, _) = tokio::time::timeout(HANDSHAKE, connect_async(&url))
             .await
             .map_err(|_| "the stream server did not answer".to_string())?
